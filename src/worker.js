@@ -15,7 +15,7 @@
  *  - /setup    -> connects the bot to Telegram, sets the menu and the welcome card
  *
  * STORAGE (KV)
- *  - u:<id>   one user (name, status, interests, ignored words, quiet hours)
+ *  - u:<id>   one user (name, status, interests, budgets, ignored words, quiet hours)
  *  - ids      list of user ids, so the timer can find everyone without a slow "list" call
  *  - q:<id>   deals waiting for a user (quiet hours, or Telegram refused the message)
  *  - state    seen deals, known feeds, and which users have a q:<id>
@@ -58,8 +58,11 @@ function inQuiet(u, h = hourNow()) {
 const quietLabel = (u) => { const q = quietOf(u); return q.on ? `${fmtH(q.start)} – ${fmtH(q.end)}` : "Off"; };
 
 // Telegram refuses messages over 4096 characters, so long lists are shortened.
-const SHOW_WORDS = 50, SHOW_IGNORED = 30;
+const SHOW_WORDS = 35, SHOW_IGNORED = 30;
 const more = (list, shown, sep) => (list.length > shown ? `${sep}<i>…and ${list.length - shown} more</i>` : "");
+
+const SHOW_BUTTONS = 30;
+const ASK_BUDGET = "💰 Budget for "; // also used to recognise the reply
 
 const T = {
   quiet: (u) => {
@@ -92,21 +95,33 @@ const T = {
     `😎 <b>${BOT_NAME}</b>\n\n` +
     `📡 Status: ${u.status === "stopped" ? "⏸ <b>Paused</b>" : "🟢 <b>Hunting deals</b>"}\n` +
     `🎯 Following: <b>${u.keywords.length}</b> interest${u.keywords.length === 1 ? "" : "s"}\n` +
+    `💰 Budgets: <b>${budgetCount(u) || "none yet"}</b>\n` +
     `🌙 Quiet hours: <b>${quietLabel(u)}</b>\n\n` +
     `What would you like to do?`,
   picks: "⭐ <b>Quick picks</b>\nTap to turn interests <b>on ✅ / off</b>:",
-  askAdd: "✍️ <b>Type what you want to follow</b>\nA product, brand or store — e.g. <code>ps5</code>, <code>nike</code>, <code>costco</code>",
+  askAdd: "✍️ <b>Type what you want to follow</b>\nA product, brand or store — e.g. <code>ps5</code>, <code>nike</code>, <code>costco</code>\n\n💰 With a budget: <code>airpods under 150</code>",
   list: (u) =>
     `📋 <b>Your interests</b>\n` +
-    (u.keywords.length ? u.keywords.slice(0, SHOW_WORDS).map((w) => `• ${esc(w)}`).join("\n") + more(u.keywords, SHOW_WORDS, "\n")
+    (u.keywords.length ? u.keywords.slice(0, SHOW_WORDS).map((w) => `• ${esc(w)}${limitOf(u, w) ? " — " + limitLabel(u.limits[w]) : ""}`).join("\n") + more(u.keywords, SHOW_WORDS, "\n")
                        : "<i>None yet — add some to start getting alerts!</i>") +
     `\n\n🚫 <b>Ignored words:</b> ${u.exclude.length ? u.exclude.slice(0, SHOW_IGNORED).map(esc).join(", ") + more(u.exclude, SHOW_IGNORED, " ") : "<i>none</i>"}\n\n` +
     (u.keywords.length ? "<i>Tap ❌ to remove an interest, or send</i> <code>/remove word</code>" : ""),
+  budgets: (u) =>
+    `💰 <b>Your budgets</b>\n\n` +
+    `Tap an interest to choose the most you want to pay, or type it, e.g. <code>airpods under 150</code> or <code>airpods 80-150</code>.\n\n` +
+    `A budget always counts: a deal for that product outside your price is not sent, even if you also follow the store.\n\n` +
+    `Many deal titles don't show a clear price. For products with a budget, I ` +
+    (u.noPrice === "skip" ? `<b>skip</b> those deals.` : `<b>send them with a note</b>.`) +
+    (u.keywords.length > SHOW_BUTTONS ? `\n\n<i>Only your first ${SHOW_BUTTONS} interests have a button. Type the budget for the others.</i>` : "") +
+    (u.keywords.length ? "" : "\n\n<i>Add an interest first.</i>"),
+  budget: (u, w) => `💰 <b>${esc(w)}</b>\n\nBudget now: <b>${limitLabel(limitOf(u, w))}</b>\n\nWhat is the most you want to pay?`,
+  askBudget: (w) => `${ASK_BUDGET}${esc(w)}\n\nReply with the most you want to pay, e.g. <code>150</code>, or a range, e.g. <code>80-150</code>.`,
   help:
     `❓ <b>How to use ${BOT_NAME}</b>\n\n` +
     `<b>Buttons</b> — tap /menu anytime to open the main menu.\n\n` +
     `<b>Commands</b> (if you prefer typing)\n` +
     `/add <i>word</i> — follow an interest\n` +
+    `/budget — set the most you want to pay (or type <code>airpods under 150</code>)\n` +
     `/remove <i>word</i> — stop following it\n` +
     `/list — your interests\n` +
     `/block <i>word</i> — ignore deals with this word\n` +
@@ -125,7 +140,7 @@ const T = {
   deletedDenied: "🗑 <b>Your data was deleted.</b>\nI only keep your Telegram ID, so that a declined request isn't sent again.",
   privacy:
     `🔐 <b>Your privacy</b>\n\n` +
-    `I only save:\n• your Telegram ID, name and @username\n• your interests, ignored words and quiet hours\n• deals waiting to be sent to you (24 hours at most)\n\n` +
+    `I only save:\n• your Telegram ID, name and @username\n• your interests, budgets, ignored words and quiet hours\n• deals waiting to be sent to you (24 hours at most)\n\n` +
     `No phone number, email or location. Only the bot owner can see the user list.\n` +
     `You can erase everything anytime with /deleteme.`,
 };
@@ -141,6 +156,7 @@ function wordId(w) {
 }
 
 const btn = (text, data) => ({ text, callback_data: data });
+const BUDGETS = [25, 50, 100, 150, 200, 300, 500, 1000];
 const KB = {
   quiet: (u) => {
     const q = quietOf(u);
@@ -155,9 +171,9 @@ const KB = {
   menu: (u) => ({
     inline_keyboard: [
       [btn("⭐ Quick picks", "picks"), btn("➕ Add interest", "add")],
-      [btn("📋 My interests", "list"), btn("🧪 Test now", "test")],
+      [btn("📋 My interests", "list"), btn("💰 Budgets", "budgets")],
+      [btn("🧪 Test now", "test"), btn("❓ Help", "help")],
       [btn(u.status === "stopped" ? "▶️ Resume alerts" : "⏸ Pause alerts", "toggle"), btn("🌙 Quiet hours", "quiet")],
-      [btn("❓ Help", "help")],
     ],
   }),
   picks: (u) => {
@@ -171,12 +187,30 @@ const KB = {
   },
   list: (u) => {
     const rows = [];
-    const kws = u.keywords.slice(0, 30);
+    const kws = u.keywords.slice(0, SHOW_BUTTONS);
     for (let i = 0; i < kws.length; i += 2) {
       rows.push(kws.slice(i, i + 2).map((w) => btn(`❌ ${w}`.slice(0, 40), `rx:${wordId(w)}`)));
     }
-    rows.push([btn("➕ Add", "add"), btn("⭐ Quick picks", "picks"), btn("⬅️ Menu", "menu")]);
+    rows.push([btn("➕ Add", "add"), btn("💰 Budgets", "budgets"), btn("⬅️ Menu", "menu")]);
     return { inline_keyboard: rows };
+  },
+  budgets: (u) => {
+    const rows = [], kws = u.keywords.slice(0, SHOW_BUTTONS);
+    for (let i = 0; i < kws.length; i += 2) {
+      rows.push(kws.slice(i, i + 2).map((w) => btn(`${w}${limitOf(u, w) ? " · " + limitLabel(u.limits[w]) : ""}`.slice(0, 60), `bd:${wordId(w)}`)));
+    }
+    rows.push([btn(u.noPrice === "skip" ? "🔕 No clear price: skip" : "🔔 No clear price: send with a note", "bnp")]);
+    rows.push([btn("⬅️ Menu", "menu")]);
+    return { inline_keyboard: rows };
+  },
+  budget: (u, w) => {
+    const id = wordId(w), now = limitOf(u, w);
+    const option = (n) => btn(`${now?.max === n && !now.min ? "✅ " : ""}${dollars(n)}`, `bs:${id}:${n}`);
+    return { inline_keyboard: [
+      BUDGETS.slice(0, 4).map(option), BUDGETS.slice(4).map(option),
+      [btn("✍️ Another amount", `bt:${id}`), btn(`${now ? "" : "✅ "}Any price`, `bs:${id}:0`)],
+      [btn("⬅️ Budgets", "budgets")],
+    ] };
   },
   back: { inline_keyboard: [[btn("⬅️ Menu", "menu")]] },
   pending: { inline_keyboard: [[btn("🔐 What data do you keep?", "privacy")]] },
@@ -250,28 +284,68 @@ function stem(w) {
 }
 const words = (s) => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/['’]s\b/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const stems = (s) => words(s).map(stem);
-function containsWord(title, word) {
-  const k = stems(word);
+// Names that mean exactly the same product. Keep it short: near matches would bring wrong deals.
+const SAME = [
+  ["ps5", "ps 5", "playstation 5"], ["ps4", "ps 4", "playstation 4"], ["xsx", "xbox series x"], ["tv", "television"],
+  ["fridge", "refrigerator"], ["cell phone", "cellphone", "mobile phone", "smartphone"], ["ssd", "solid state drive"], ["hdd", "hard drive", "hard disk"],
+  ["gpu", "graphics card", "video card"], ["bbq", "barbecue", "barbeque"], ["sofa", "couch"], ["robot vacuum", "robovac", "robotic vacuum"],
+  ["ebike", "e bike", "electric bike"], ["escooter", "e scooter", "electric scooter"], ["desktop pc", "desktop computer"], ["usb c", "type c"],
+  ["pajamas", "pyjamas"], ["jewelry", "jewellery"], ["pants", "trousers"], ["diapers", "nappies"], ["shoppers drug mart", "sdm"],
+].map((group) => group.map((name) => ({ name, stems: stems(name) })));
+const find = (list, part) => list.findIndex((_, i) => part.every((x, j) => list[i + j] === x));
+/** Remembers answers: the same interests are compared with every deal, and the same title with every interest. */
+function remember(fn) {
+  const known = new Map();
+  return (key) => {
+    if (!known.has(key)) { if (known.size >= 2000) known.clear(); known.set(key, fn(key)); }
+    return known.get(key);
+  };
+}
+/** The word itself, plus the same word with another name in it: "ps5 controller" -> "playstation 5 controller" */
+const namesOf = remember((word) => {
+  const w = words(word), k = w.map(stem), names = [w.join(" ")];
+  for (const group of SAME) {
+    const mine = group.find((g) => find(k, g.stems) >= 0);
+    if (!mine) continue;
+    const at = find(k, mine.stems);
+    for (const g of group) if (g !== mine) names.push([...w.slice(0, at), g.name, ...w.slice(at + mine.stems.length)].join(" "));
+  }
+  return names.map((n) => ({ stems: stems(n), joined: stem(words(n).join("")) }));
+});
+const partsOf = remember((title) => { const raw = words(title); return { raw, stems: raw.map(stem) }; });
+const containsWord = (title, word) => namesOf(word).some((name) => containsName(title, name));
+function containsName(title, { stems: k, joined }) {
   if (!k.length) return false;
   // "free" means freebies, not every deal with free shipping
   if (k.length === 1 && k[0] === stem("free")) title = title.replace(/\bfree\s+(shipping|delivery|returns?)\b/gi, " ");
-  const raw = words(title), t = raw.map(stem);
-  for (let i = 0; i + k.length <= t.length; i++) if (k.every((x, j) => t[i + j] === x)) return true;
+  const { raw, stems: t } = partsOf(title);
+  if (find(t, k) >= 0) return true;
   // Same letters, different spacing: "ps5" = "PS 5", "airpods" = "Air Pods", "best buy" = "BestBuy"
-  const joined = stem(words(word).join(""));
   if (joined.length < 3) return false;
   for (let i = 0; i < raw.length; i++)
     for (let j = i, w = ""; j < raw.length && w.length <= joined.length; j++) { w += raw[j]; if (stem(w) === joined) return true; }
   return false;
 }
-const containsAny = (title, list) => list.some((w) => containsWord(title, w));
 // "dead" only counts as a label ("[Dead] ...", "DEAD: ...", "... - dead"), so Dead Sea and Red Dead still arrive.
 const DEAD_LABEL = /[[(*]\s*dead\s*[\])*]|^\s*dead\s*[:|–-]|[:|–-]\s*dead\s*$/i;
 const isIgnored = (title, list) => list.some((w) => (w === "dead" ? DEAD_LABEL.test(title) : containsWord(title, w)));
-function wants(user, title, interests = user.keywords) {
-  if (!interests?.length) return false;
-  if (user.exclude?.length && isIgnored(title, user.exclude)) return false;
-  return containsAny(title, interests);
+/** Does this user want the deal? Returns null, or { note } with a remark for the card (usually ""). */
+function wants(user, title, interests = user.keywords, limits = user.limits) {
+  if (!interests?.length) return null;
+  if (user.exclude?.length && isIgnored(title, user.exclude)) return null;
+  const found = interests.filter((w) => containsWord(title, w));
+  if (!found.length) return null;
+  let note = "";
+  for (const w of found) {
+    const limit = limitOf({ limits }, w);
+    if (!limit) continue;
+    const amounts = amountsOf(title);
+    if (!amounts.length) {
+      if (user.noPrice === "skip") return null;
+      note ||= `ℹ️ <b>${priceOf(title) ? "Price hard to compare" : "Price not shown"}.</b> Your budget for ${esc(w)}: ${limitLabel(limit)}`;
+    } else if (!amounts.some((n) => n <= limit.max && n >= (limit.min || 0))) return null;
+  }
+  return { note };
 }
 const DEFAULT_INTERESTS = ["amazon", "walmart", "best buy", "costco"];
 const newUser = (name, status) => ({ name, status, keywords: [...DEFAULT_INTERESTS], exclude: ["expired", "dead"] });
@@ -290,18 +364,62 @@ const MONEY = new RegExp(
   String.raw`|(?<![\d.,$])(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:[.,]\d{2})?\s?\$(?!\s?\d)`, "gi");                              // 129.99$ (Quebec style)
 // Words just before / after an amount that mean "this is not the price you pay".
 const NOT_BEFORE = /(?:\b(?:save|saves|saving|savings|reg|regular|regularly|was|orig|originally|original|msrp|list|value|valued|valued at|worth|spend|over|earn|bonus|get|off|extra|up to|credit|deposit|minimum|min|before)(?: price)?|\+)[\s.:=~(]*$/i;
-const NOT_AFTER = /^\+?[\s-]*(?:off|discount|savings?|rebate|vouchers?|coupons?|gift ?cards?|gc|credits?|value|msr|msrp|bonus|cash ?back|cheaper|down|minimum|min|less|reg|regular)\b/i;
+const NOT_AFTER = /^\+?[\s-]*(?:off|discount|savings?|rebate|vouchers?|coupons?|gift ?cards?|gc|credits?|value|msr|msrp|bonus|cash ?back|cheaper|down|minimum|min|less|reg|regular|shipping|delivery|orders?|purchase)\b/i;
 const IS_PRICE = /(?:\b(?:now|only|just|for|at|to|sale|clearance|price|pay)|[@=])[\s:]*$/i;
-/** The price to pay, or "" when the title is unclear. No price is better than a wrong one. */
+/** Every amount in the title that can be the price to pay. No price is better than a wrong one. */
+function pricesIn(title) {
+  return [...title.matchAll(MONEY)].map((m) => ({ text: m[0].trim(), before: title.slice(0, m.index), after: title.slice(m.index + m[0].length) }))
+    .filter((p) => !NOT_BEFORE.test(p.before) && !NOT_AFTER.test(p.after) && !/^ \d{3}(?!\w)/.test(p.after));
+}
 function priceOf(title) {
-  let first = "";
-  for (const m of title.matchAll(MONEY)) {
-    const before = title.slice(0, m.index), after = title.slice(m.index + m[0].length);
-    if (NOT_BEFORE.test(before) || NOT_AFTER.test(after) || /^ \d{3}(?!\w)/.test(after)) continue;
-    if (IS_PRICE.test(before)) return m[0].trim();
-    first ||= m[0].trim();
-  }
-  return first;
+  const all = pricesIn(title);
+  return (all.find((p) => IS_PRICE.test(p.before)) || all[0])?.text || "";
+}
+/** The same prices as numbers, to compare with a budget. US dollars and monthly prices can't be compared, so they are left out. */
+function amountsOf(title) {
+  return pricesIn(title)
+    .filter((p) => !/usd|month|mo\b|year|yr/i.test(p.text) && !/\bUS\s?$/i.test(p.before) && !/^\s?(?:US\b|\(US|per (?:month|year)|a (?:month|year)|monthly)/i.test(p.after))
+    .flatMap((p) => p.text.match(/\d(?:[\d.,]|\s(?=\d{3}))*k?/gi).map(toNumber));
+}
+function toNumber(text) {
+  const n = text.replace(/\s|,(?=\d{3})/g, "").replace(",", "."); // 1,299.99 and 1 299,99
+  return parseFloat(n) * (/k$/i.test(n) ? 1000 : 1);
+}
+
+// ---------------------------------------------------------------- budgets
+
+const limitOf = (u, w) => (Object.hasOwn(u.limits || {}, w) ? u.limits[w] : undefined);
+const dollars = (n) => "$" + n.toLocaleString("en-CA");
+const limitLabel = (l) => (!l ? "any price" : l.min ? `${dollars(l.min)}–${dollars(l.max)}` : `up to ${dollars(l.max)}`);
+const budgetCount = (u) => u.keywords.filter((w) => limitOf(u, w)).length;
+const AMOUNT = String.raw`\$?\s?(\d{1,6}(?:\.\d{1,2})?)\s?\$?`;
+const RANGE = new RegExp(String.raw`^${AMOUNT}\s*(?:-|–|to)\s*${AMOUNT}$`);
+const UP_TO = new RegExp(String.raw`^(?:(?:under|below|up to|max|less than|<=?)\s*)?${AMOUNT}$`);
+/** "150", "under 150", "1.2k" or "80-150" -> { max, min? }, or null */
+function parseLimit(text) {
+  text = text.trim().replace(/(\d),(?=\d{3}(?!\d))/g, "$1").replace(/(\d+(?:\.\d+)?)k\b/gi, (_, n) => String(Math.round(n * 1000)));
+  const range = text.match(RANGE), one = text.match(UP_TO);
+  if (range) return +range[1] < +range[2] ? { min: +range[1], max: +range[2] } : null;
+  return one && +one[1] > 0 ? { max: +one[1] } : null;
+}
+const ONLY_BUDGET = /^(?:under|below|up to|max|less than|<)\s*\$?\d[\d.,]*k?\$?$/i; // a budget without a product
+const WITH_BUDGET = /^(.+?)\s+((?:(?:under|below|up to|max|less than)\s|<).+|\$?\d[\d.,]*k?\$?\s*(?:-|–|to)\s*\$?\d[\d.,]*k?\$?)$/i;
+/** "airpods under 150" -> { word: "airpods", limit: { max: 150 } }. "airpods any price" -> limit null. No budget typed -> no limit. */
+function parseInterest(text) {
+  const any = text.match(/^(.+?)\s+any price$/i);
+  if (any) return { word: any[1], limit: null };
+  const m = text.match(WITH_BUDGET), limit = m && parseLimit(m[2]);
+  // "iphone 15-17" and "shoes 8-10" are models and sizes, not prices
+  if (!limit || (limit.min !== undefined && limit.max < 20 && !m[2].includes("$"))) return { word: text };
+  return { word: m[1], limit };
+}
+function setLimit(user, word, limit) {
+  const { [word]: _, ...rest } = user.limits || {};
+  user.limits = limit ? { ...rest, [word]: limit } : rest;
+}
+function removeInterest(user, word) {
+  user.keywords.splice(user.keywords.indexOf(word), 1);
+  setLimit(user, word, null);
 }
 
 // A nice-looking deal card with a "View deal" button and a link preview (image).
@@ -311,7 +429,7 @@ function dealCard(p) {
   if (m) { store = m[1]; title = m[2]; }
   const price = priceOf(title);
   const head = p.kind === "hot" ? "🔥 <b>HOT DEAL</b>" : "📰 <b>RFD PICK</b>";
-  const text = `${head}${store ? "  ·  🏷 " + esc(store) : ""}\n\n<b>${esc(title)}</b>` + (price ? `\n\n💰 <b>${esc(price)}</b>` : "");
+  const text = `${head}${store ? "  ·  🏷 " + esc(store) : ""}\n\n<b>${esc(title)}</b>` + (price ? `\n\n💰 <b>${esc(price)}</b>` : "") + (p.note ? `\n\n${p.note}` : "");
   if (!/^https?:\/\//.test(p.link || "")) return { text, extra: {} }; // Telegram refuses a button without a link
   return {
     text,
@@ -425,12 +543,13 @@ async function fetchPosts() {
 // Show deals from the last few hours that match some words - instant proof the bot works.
 const RECENT_HOURS = 3;
 const firstOf = (hits, n) => (hits.length > n ? `. Here are the first ${n}` : "");
+const withNotes = (user, posts, words, limits) => posts.map((p) => ({ ...p, ...wants(user, p.title, words, limits) })).filter((p) => p.note !== undefined);
 async function showRecent(env, cid, user, words) {
   if (!words?.length) return;
   const posts = await fetchPosts();
   if (!posts.length) return send(env, cid, T.feedDown);
   const since = Date.now() - RECENT_HOURS * 3600 * 1000;
-  const hits = posts.filter((p) => (isNaN(p.time) || p.time >= since) && wants(user, p.title, words));
+  const hits = withNotes(user, posts.filter((p) => isNaN(p.time) || p.time >= since), words);
   const label = words.map((w) => `<b>${esc(w)}</b>`).join(", ");
   if (!hits.length) {
     return send(env, cid, `🔎 I checked the last ${RECENT_HOURS} hours for ${label} — nothing yet.\n📡 I'll ping you the moment a deal appears!`);
@@ -441,11 +560,13 @@ async function showRecent(env, cid, user, words) {
 
 async function runTest(env, cid, user, word) {
   const posts = await fetchPosts();
-  const words = word ? [word] : user.keywords;
-  const label = word ? `“${esc(word)}”` : "your interests";
+  const typed = word && parseInterest(word);
+  const words = typed ? [typed.word] : user.keywords;
+  const limits = typed?.limit ? { [typed.word]: typed.limit } : user.limits;
+  const label = typed ? `“${esc(typed.word)}”${limitOf({ limits }, typed.word) ? ` (${limitLabel(limitOf({ limits }, typed.word))})` : ""}` : "your interests";
   if (!words.length) return send(env, cid, "🎯 Add some interests first, then I can search for you!", { reply_markup: KB.menu(user) });
   if (!posts.length) return send(env, cid, T.feedDown, { reply_markup: KB.back });
-  const hits = posts.filter((p) => wants(user, p.title, words));
+  const hits = withNotes(user, posts, words, limits);
   if (!hits.length) {
     return send(env, cid, `🧪 <b>Test search</b>\nI checked <b>${posts.length}</b> current deals — nothing matches ${label} right now.\n\n<i>Don't worry, I'll ping you the moment one appears!</i> 📡`, { reply_markup: KB.back });
   }
@@ -455,6 +576,7 @@ async function runTest(env, cid, user, word) {
 
 // ---------------------------------------------------------------- messages (commands & text)
 
+const ASK_REPLY = { force_reply: true, input_field_placeholder: "e.g. 150 or 80-150" };
 const MAX_INTERESTS = 100, MAX_IGNORED = 50, MAX_LENGTH = 40;
 
 async function handleMessage(env, msg) {
@@ -508,20 +630,34 @@ async function handleMessage(env, msg) {
   // Plain text (no slash) = add it as an interest. Friendly and fast.
   if (!isCmd || cmd === "/add") {
     if (!arg) return send(env, cid, T.askAdd, { reply_markup: { force_reply: true, input_field_placeholder: "e.g. ps5, nike, costco" } });
-    const typed = [...new Set(arg.split(",").map((w) => w.trim()).filter(Boolean))].slice(0, 10);
-    const usable = typed.filter((w) => w.length <= MAX_LENGTH && words(w).length);
+    // Answer to "Budget for airpods": only an amount
+    const asked = msg.reply_to_message?.from?.is_bot && (msg.reply_to_message.text || "").split("\n")[0];
+    if (!isCmd && asked?.startsWith(ASK_BUDGET)) {
+      const word = asked.slice(ASK_BUDGET.length).trim(), limit = parseLimit(arg);
+      if (!kw.includes(word)) return send(env, cid, T.budgets(user), { reply_markup: KB.budgets(user) });
+      if (!limit) return send(env, cid, T.askBudget(word), { reply_markup: ASK_REPLY });
+      setLimit(user, word, limit); changed = true; await save();
+      return send(env, cid, `✅ <b>${esc(word)}</b>: ${limitLabel(limit)}`, { reply_markup: KB.budgets(user) });
+    }
+    const list = arg.replace(/(\d),(?=\d{3}(?!\d))/g, "$1").split(",").map((w) => w.trim()).filter(Boolean).slice(0, 10).map(parseInterest); // 1,200 is one number
+    const usable = list.filter(({ word }) => word.length <= MAX_LENGTH && words(word).length && !ONLY_BUDGET.test(word));
     if (!usable.length) return send(env, cid, `🤔 Please send a word or short name with letters or numbers, up to ${MAX_LENGTH} characters.`, { reply_markup: KB.menu(user) });
-    const wanted = usable.filter((w) => !kw.includes(w));
+    const wanted = [...new Set(usable.map(({ word }) => word).filter((w) => !kw.includes(w)))];
     const added = wanted.slice(0, Math.max(0, MAX_INTERESTS - kw.length));
-    if (wanted.length && !added.length) return send(env, cid, `📋 You already follow ${kw.length} interests, which is the maximum. Remove one first with /list.`);
     added.forEach((w) => kw.push(w));
-    changed = added.length > 0;
+    const budgets = usable.filter(({ word, limit }) => kw.includes(word) && (limit || (limit === null && limitOf(user, word))));
+    budgets.forEach(({ word, limit }) => setLimit(user, word, limit));
+    if (wanted.length && !added.length && !budgets.length) return send(env, cid, `📋 You already follow ${kw.length} interests, which is the maximum. Remove one first with /list.`);
+    changed = added.length > 0 || budgets.length > 0;
     await save();
-    await send(env, cid,
-      added.length ? `✅ <b>Added:</b> ${added.map(esc).join(", ")}\n🎯 You now follow <b>${kw.length}</b> interests. I'll ping you when a deal shows up!`
-                   : `👍 You already follow <b>${usable.map(esc).join(", ")}</b>.`,
-      { reply_markup: KB.menu(user) });
-    if (added.length) await showRecent(env, cid, user, added);
+    const name = (w) => `${esc(w)}${limitOf(user, w) ? ` (${limitLabel(limitOf(user, w))})` : ""}`;
+    const updated = budgets.filter(({ word }) => !added.includes(word)).map(({ word }) => word);
+    await send(env, cid, [
+      added.length && `✅ <b>Added:</b> ${added.map(name).join(", ")}\n🎯 You now follow <b>${kw.length}</b> interests. I'll ping you when a deal shows up!`,
+      updated.length && `💰 <b>Budget saved:</b> ${updated.map(name).join(", ")}`,
+      !changed && `👍 You already follow <b>${usable.map(({ word }) => esc(word)).join(", ")}</b>.`,
+    ].filter(Boolean).join("\n"), { reply_markup: KB.menu(user) });
+    if (changed) await showRecent(env, cid, user, [...added, ...updated]);
     return;
   }
 
@@ -536,10 +672,13 @@ async function handleMessage(env, msg) {
       user.status = "stopped"; changed = true; await save();
       return send(env, cid, "⏸ <b>Alerts paused.</b>\nTap ▶️ <b>Resume alerts</b> or send /start when you want them back.", { reply_markup: KB.menu(user) });
     case "/remove":
-      if (arg && kw.includes(arg)) { kw.splice(kw.indexOf(arg), 1); changed = true; await save(); return send(env, cid, `🗑 Removed <b>${esc(arg)}</b>.`, { reply_markup: KB.list(user) }); }
+      if (arg && kw.includes(arg)) { removeInterest(user, arg); changed = true; await save(); return send(env, cid, `🗑 Removed <b>${esc(arg)}</b>.`, { reply_markup: KB.list(user) }); }
       return send(env, cid, T.list(user), { reply_markup: KB.list(user) });
     case "/list":
       return send(env, cid, T.list(user), { reply_markup: KB.list(user) });
+    case "/budget":
+    case "/budgets":
+      return send(env, cid, T.budgets(user), { reply_markup: KB.budgets(user) });
     case "/block":
       if (arg.length > MAX_LENGTH || (arg && !words(arg).length)) return send(env, cid, `🤔 Please send one word or short name, up to ${MAX_LENGTH} characters.`);
       if (arg && !ex.includes(arg) && ex.length >= MAX_IGNORED) return send(env, cid, "🚫 Your list of ignored words is full. Remove one with <code>/unblock word</code> first.");
@@ -631,7 +770,7 @@ async function handleCallback(env, cq) {
       let recent = null;
       if (p) {
         const i = kw.indexOf(p[2]);
-        if (i >= 0) { kw.splice(i, 1); toast = `Removed ${p[1]}`; } else { kw.push(p[2]); toast = `✅ ${p[1]} added`; recent = p[2]; }
+        if (i >= 0) { removeInterest(user, p[2]); toast = `Removed ${p[1]}`; } else { kw.push(p[2]); toast = `✅ ${p[1]} added`; recent = p[2]; }
         await save();
         await tg(env, "editMessageReplyMarkup", { chat_id: cid, message_id: mid, reply_markup: KB.picks(user) });
         if (recent) { await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: toast }); toast = null; await showRecent(env, cid, user, [recent]); }
@@ -639,11 +778,29 @@ async function handleCallback(env, cq) {
     } else if (data === "list") await edit(env, cid, mid, T.list(user), KB.list(user));
     else if (data.startsWith("rx:")) {
       const i = kw.findIndex((w) => wordId(w) === data.slice(3));
-      if (i >= 0) { toast = `Removed ${kw[i]}`; kw.splice(i, 1); await save(); }
+      if (i >= 0) { toast = `Removed ${kw[i]}`; removeInterest(user, kw[i]); await save(); }
       await edit(env, cid, mid, T.list(user), KB.list(user));
     } else if (data.startsWith("rm:")) { // button from before the update: it only knew a position, so refresh the list
       toast = "I refreshed this list. Please tap again.";
       await edit(env, cid, mid, T.list(user), KB.list(user));
+    } else if (data === "budgets") await edit(env, cid, mid, T.budgets(user), KB.budgets(user));
+    else if (data === "bnp") {
+      user.noPrice = user.noPrice === "skip" ? "send" : "skip";
+      toast = user.noPrice === "skip" ? "Deals without a clear price are skipped" : "Deals without a clear price are sent with a note";
+      await save();
+      await edit(env, cid, mid, T.budgets(user), KB.budgets(user));
+    } else if (/^b[dst]:/.test(data)) {
+      const [what, id, amount] = data.split(":"), w = kw.find((x) => wordId(x) === id);
+      if (!w) { toast = "You no longer follow this."; await edit(env, cid, mid, T.budgets(user), KB.budgets(user)); return; }
+      if (what === "bt") { await send(env, cid, T.askBudget(w), { reply_markup: ASK_REPLY }); return; }
+      if (what === "bs") {
+        setLimit(user, w, +amount > 0 ? { max: +amount } : null);
+        toast = `💰 ${w}: ${limitLabel(limitOf(user, w))}`;
+        await save();
+        await edit(env, cid, mid, T.budgets(user), KB.budgets(user));
+        return;
+      }
+      await edit(env, cid, mid, T.budget(user, w), KB.budget(user, w));
     } else if (data === "add") {
       await send(env, cid, T.askAdd, { reply_markup: { force_reply: true, input_field_placeholder: "e.g. ps5, nike, costco" } });
     } else if (data === "test") {
@@ -709,8 +866,8 @@ async function checkDeals(env) {
   for (const [cid, u] of Object.entries(users)) {
     if (u.status !== "approved") continue;
     const quiet = inQuiet(u, hour);
-    const hits = fresh.filter((p) => wants(u, p.title));
-    if (hits.length) queues[cid] = [...(queues[cid] || []), ...hits.map(({ title, link, kind }) => ({ title, link, kind, at: now, quiet }))].slice(-MAX_WAITING);
+    const hits = withNotes(u, fresh);
+    if (hits.length) queues[cid] = [...(queues[cid] || []), ...hits.map(({ title, link, kind, note }) => ({ title, link, kind, note, at: now, quiet }))].slice(-MAX_WAITING);
   }
 
   // 3. Send what can be sent now. Anything left stays in the queue for the next minute.
@@ -781,6 +938,7 @@ async function setup(env, origin) {
     { command: "menu", description: "🏠 Main menu" },
     { command: "add", description: "➕ Follow an interest" },
     { command: "list", description: "📋 My interests" },
+    { command: "budget", description: "💰 Set the most you want to pay" },
     { command: "test", description: "🧪 Search current deals now" },
     { command: "stop", description: "⏸ Pause alerts" },
     { command: "quiet", description: "🌙 Quiet hours (no alerts at night)" },

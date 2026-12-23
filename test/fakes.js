@@ -61,7 +61,9 @@ export function startBot({ users = {}, kv = {}, upgraded = true, time = "2026-12
     method: "POST", headers: { "X-Telegram-Bot-Api-Secret-Token": key }, body: JSON.stringify(body) }), env, ctx));
   bot.open = (path) => run((ctx) => worker.fetch(new Request("https://bot.example" + path), env, ctx));
   bot.minute = () => { bot.now += 60_000; return run((ctx) => worker.scheduled({}, env, ctx)); };
-  bot.says = (id, text) => bot.post({ message: { chat: { id: +id, type: "private" }, from: { first_name: "Alex" }, text } });
+  // `answering` is the bot message this one replies to
+  bot.says = (id, text, answering) => bot.post({ message: { chat: { id: +id, type: "private" }, from: { first_name: "Alex" }, text,
+    ...(answering && { reply_to_message: { from: { is_bot: true }, text: answering.text.replace(/<[^>]+>/g, "") } }) } });
   bot.taps = (id, data) => bot.post({ callback_query: { id: "cb", data, message: { message_id: 7, chat: { id: +id } } } });
   bot.at = (iso) => { bot.now = RealDate.parse(iso); };
   bot.stored = (k) => (data.has(k) ? JSON.parse(data.get(k)) : null);

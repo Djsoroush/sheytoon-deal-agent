@@ -345,3 +345,169 @@ test("a brand-new copy starts with the owner", async () => {
   assert.deepEqual(bot.deals(5), ["Costco new"]);
   assert.deepEqual(bot.deals(OWNER), ["Costco new"]);
 });
+
+// ------------------------------------------------------------------ budgets
+const BUDGETS = [
+  // what the user typed, deal title, sent?, with a note?
+  ["airpods under 150", "[Costco] AirPods 4 $149.99", true, false],
+  ["airpods under 150", "[Costco] AirPods 4 $150", true, false],
+  ["airpods under 150", "[Costco] AirPods Pro $199.99", false],
+  ["airpods under 150", "AirPods Pro save $100, now $199", false],
+  ["airpods under 150", "AirPods Pro $199 + $20 shipping", false],
+  ["airpods under 150", "AirPods Pro $199 ($5 shipping)", false],
+  ["airpods under 150", "AirPods Pro, great price", true, true],
+  ["airpods under 150", "AirPods Pro $120 USD", true, true],
+  ["airpods under 150", "AirPods Pro US$120", true, true],
+  ["airpods $80-$150", "AirPods $59", false],
+  ["airpods 80-150", "AirPods $99", true, false],
+  ["airpods 80 to 150", "AirPods $151", false],
+  ["laptop under 1,200", "Laptop $1,199.99", true, false],
+  ["laptop under 1.2k", "Laptop $1,299.99", false],
+  ["laptop <1200", "Laptop 1 299,99 $", false],
+  ["jacket up to 60", "Jackets $50-$80", true, false],
+  ["ps5 under 500", "PlayStation 5 console $649", false],
+];
+for (const [typed, title, sent, note = false] of BUDGETS) {
+  test(`"${typed}" ${sent ? "gets" : "skips"} "${title}"${note ? " with a note" : ""}`, async () => {
+    const bot = startBot({ users: { 2: person({ keywords: [] }) } });
+    await bot.says(2, typed);
+    bot.messages = [];
+    bot.feed = [{ id: "a", title }];
+    await bot.minute();
+    assert.equal(bot.deals(2).length, sent ? 1 : 0);
+    if (sent) assert.equal(bot.sentTo(2)[0].text.includes("Your budget for"), note);
+  });
+}
+
+test("typing a budget saves the word without the budget", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["nike"] }) } });
+  await bot.says(2, "Airpods under 1,150, nike 50-80, lego");
+  assert.deepEqual(bot.stored("u:2").keywords, ["nike", "airpods", "lego"]);
+  assert.deepEqual(bot.stored("u:2").limits, { airpods: { max: 1150 }, nike: { min: 50, max: 80 } });
+  await bot.says(2, "airpods any price");
+  assert.deepEqual(bot.stored("u:2").limits, { nike: { min: 50, max: 80 } });
+});
+
+test("model numbers, sizes and brand names are not budgets", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: [] }) } });
+  const typed = ["iphone 15-17", "shoes 8-10", "nike under armour", "playstation 5", "windows 11"];
+  for (const w of typed) await bot.says(2, w);
+  assert.deepEqual(bot.stored("u:2").keywords, typed);
+  assert.deepEqual(bot.stored("u:2").limits || {}, {});
+});
+
+test("a budget without a product is not saved as an interest", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: [] }) } });
+  await bot.says(2, "under 150");
+  assert.deepEqual(bot.stored("u:2").keywords, []);
+});
+
+test("a budget wins over a store the user follows", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["amazon", "airpods"], limits: { airpods: { max: 150 } } }) } });
+  bot.feed = [{ id: "a", title: "[Amazon] AirPods $199" }, { id: "b", title: "[Amazon] Towels $19" }];
+  await bot.minute();
+  assert.deepEqual(bot.deals(2), ["Towels $19"]);
+});
+
+test("an interest without a budget works as before, whatever its name", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["constructor"], limits: {} }) } });
+  bot.feed = [{ id: "a", title: "Constructor set $900" }];
+  await bot.minute();
+  assert.equal(bot.deals(2).length, 1);
+});
+
+test("the main menu has a Budgets button, and a budget can be set and removed with taps", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["airpods"] }) } });
+  const buttons = (m) => m.reply_markup.inline_keyboard.flat();
+  const last = () => bot.messages.filter((m) => m.method === "editMessageText").at(-1);
+  await bot.says(2, "/menu");
+  const open = buttons(bot.sentTo(2)[0]).find((b) => /Budgets/.test(b.text));
+  await bot.taps(2, open.callback_data);
+  await bot.taps(2, buttons(last()).find((b) => /airpods/.test(b.text)).callback_data);
+  const options = buttons(last());
+  await bot.taps(2, options.find((b) => b.text === "$150").callback_data);
+  assert.deepEqual(bot.stored("u:2").limits, { airpods: { max: 150 } });
+  assert.match(JSON.stringify(last()), /airpods · up to \$150/);
+  await bot.taps(2, options.find((b) => /Any price/.test(b.text)).callback_data);
+  assert.deepEqual(bot.stored("u:2").limits, {});
+});
+
+test("another amount can be typed as an answer", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["m&m's"] }) } });
+  await bot.says(2, "/budget");
+  await bot.taps(2, bot.sentTo(2)[0].reply_markup.inline_keyboard[0][0].callback_data.replace("bd:", "bt:"));
+  const question = { text: bot.sentTo(2).at(-1).text.replace("&amp;", "&") };
+  await bot.says(2, "cheap", question);
+  assert.equal(bot.stored("u:2").limits, undefined);
+  await bot.says(2, "$12.50", question);
+  assert.deepEqual(bot.stored("u:2").limits, { "m&m's": { max: 12.5 } });
+  assert.deepEqual(bot.stored("u:2").keywords, ["m&m's"]);
+});
+
+test("deals without a clear price can be skipped", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["airpods", "lego"], limits: { airpods: { max: 150 } } }) } });
+  await bot.taps(2, "bnp");
+  bot.feed = [{ id: "a", title: "AirPods sale" }, { id: "b", title: "Lego sale" }];
+  await bot.minute();
+  assert.deepEqual(bot.deals(2), ["Lego sale"]);
+  await bot.taps(2, "bnp");
+  assert.equal(bot.stored("u:2").noPrice, "send");
+});
+
+test("the note stays on a deal held during quiet hours", async () => {
+  const bot = startBot({ time: NIGHT, users: { 2: person({ keywords: ["airpods"], limits: { airpods: { max: 150 } } }) } });
+  bot.feed = [{ id: "a", title: "AirPods sale" }];
+  await bot.minute();
+  assert.equal(bot.sentTo(2).length, 0);
+  assert.match(bot.stored("q:2")[0].note, /up to \$150/);
+});
+
+test("removing an interest removes its budget", async () => {
+  const user = () => person({ keywords: ["airpods"], limits: { airpods: { max: 150 } } });
+  const bot = startBot({ users: { 2: user(), 3: user() } });
+  await bot.says(2, "/remove airpods");
+  await bot.says(3, "/list");
+  await bot.taps(3, bot.sentTo(3)[0].reply_markup.inline_keyboard[0][0].callback_data);
+  for (const id of [2, 3]) { assert.deepEqual(bot.stored("u:" + id).keywords, []); assert.deepEqual(bot.stored("u:" + id).limits, {}); }
+});
+
+test("/test accepts a budget and does not save it", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["costco"] }) } });
+  bot.feed = [{ id: "a", title: "AirPods $99" }, { id: "b", title: "AirPods Max $599" }];
+  await bot.says(2, "/test airpods under 150");
+  assert.deepEqual(bot.deals(2), ["AirPods $99"]);
+  assert.equal(bot.stored("u:2").limits, undefined);
+});
+
+test("the longest list and budget screen fit in one Telegram message", async () => {
+  const keywords = Array.from({ length: 100 }, (_, i) => ("&".repeat(1) + "w".repeat(36) + i).slice(0, 40));
+  const limits = Object.fromEntries(keywords.map((w) => [w, { min: 100000, max: 900000 }]));
+  const bot = startBot({ users: { 2: person({ keywords, limits, exclude: Array.from({ length: 50 }, (_, i) => "x".repeat(37) + i) }) } });
+  await bot.says(2, "/list");
+  await bot.says(2, "/budget");
+  for (const m of bot.sentTo(2)) assert.ok(m.text.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").length <= 4096);
+});
+
+// ------------------------------------------------------------------ same product, other name
+const NAMES = [
+  ["ps5", "PlayStation 5 Slim", true], ["playstation 5", "PS5 Slim", true], ["ps 5 controller", "PlayStation 5 DualSense Controllers", false],
+  ["ps5 controller", "PlayStation 5 Controllers", true], ["ps5", "PlayStation 4", false], ["ps5", "PlayStation gift card", false],
+  ["tv", "55 inch Television", true], ["fridge", "Samsung Refrigerators", true], ["cellphone", "Mobile phone plans", true],
+  ["hard drive", "Seagate HDD 8TB", true], ["graphics card", "RTX GPU", true], ["bbq", "Weber Barbecues", true], ["couch", "Leather sofas", true],
+  ["type c cable", "USB-C cables", true], ["electric bike", "E-Bike sale", true], ["ssd", "Hard drive", false], ["jewelry", "Jewellery sale", true],
+];
+for (const [word, title, sent] of NAMES) {
+  test(`"${word}" ${sent ? "finds" : "does not find"} "${title}"`, async () => {
+    const bot = startBot({ users: { 2: person({ keywords: [word] }) } });
+    bot.feed = [{ id: "a", title }];
+    await bot.minute();
+    assert.equal(bot.deals(2).length, sent ? 1 : 0);
+  });
+}
+
+test("an ignored word also covers the other names", async () => {
+  const bot = startBot({ users: { 2: person({ keywords: ["costco"], exclude: ["tv"] }) } });
+  bot.feed = [{ id: "a", title: "Costco television $300" }];
+  await bot.minute();
+  assert.equal(bot.deals(2).length, 0);
+});
