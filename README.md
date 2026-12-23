@@ -15,8 +15,9 @@ It watches [RedFlagDeals](https://forums.redflagdeals.com/hot-deals-f9/) (Canada
 - 👥 **Multi-user** — every user has their own interests and blocked words
 - 🎁 **Ready from day one** — new users start with Amazon, Walmart, Best Buy and Costco (editable)
 - 🔎 **Instant proof it works** — adding an interest immediately searches the last 3 hours of deals
-- 🧠 **Smart matching** — a light stemmer matches word forms: *towel = towels, run = running, battery = batteries*
-- 🌙 **Quiet hours** — no alerts at night (default 11 PM–8 AM, editable per user); held deals arrive in a morning summary
+- 🧠 **Smart matching** — a light stemmer matches word forms: *towel = towels, run = running, cookie = cookies*, and different spacing: *PS5 = PS 5, Best Buy = BestBuy*
+- 💰 **Careful prices** — the card shows the price you pay, not the discount (*"Save $100, now $499"* shows $499), and shows none when the title is unclear
+- 🌙 **Quiet hours** — no alerts at night (default 11 PM–8 AM, editable per user); held deals arrive together when quiet hours end
 - 🔐 **Invite-only** — the owner approves or denies new users with one tap
 - ⭐ **Interactive UI** — inline buttons, quick-pick interests, rich deal cards with a "View deal" button and image preview
 - 🧪 **Test search** — search current deals on demand
@@ -45,10 +46,15 @@ It watches [RedFlagDeals](https://forums.redflagdeals.com/hot-deals-f9/) (Canada
 | Data source | RSS / Atom feeds |
 
 **Design notes**
+- Each user has their own KV key, so two people changing something at the same moment can't overwrite each other.
+- If Telegram is busy or offline, the deal stays in the user's queue and is sent again a minute later, for up to 24 hours.
+- At most 40 messages are sent per run, because the free plan allows 50 outside requests. The rest follow a minute later.
+- The timer reads every user once a minute. The free plan's 100,000 KV reads a day are enough for roughly 60 users.
 - KV writes happen only when data changes, which keeps the bot well inside the free plan (1,000 writes/day).
 - A brand-new feed is "remembered" on its first read, so users never get flooded with old posts.
 - Keyword matching is whole-word and case-insensitive, with a small stemmer for plurals, *-ing* and *-ed* forms, plus per-user exclusion words.
-- Deals found during a user's quiet hours are queued in KV and delivered together when the quiet period ends.
+- `/deleteme` erases the user, their waiting deals and their copy in the two-week upgrade backup. A declined user's Telegram ID is kept, so the same request isn't sent again.
+- Deals found during a user's quiet hours are queued in KV and delivered together when the quiet period ends, or within a minute if the user turns quiet hours off.
 
 ## 🤖 Bot commands
 
@@ -86,12 +92,20 @@ It watches [RedFlagDeals](https://forums.redflagdeals.com/hot-deals-f9/) (Canada
    ```bash
    wrangler deploy
    ```
-7. **Connect Telegram:** open `https://<your-worker>.workers.dev/setup` in a browser. You should see four ✅ lines.
+7. **Connect Telegram:** open `https://<your-worker>.workers.dev/setup` in a browser. You should see four ✅ lines. If the bot ever stops answering while alerts still arrive, open this address again. The bot checks its connection once a day and tells the owner if it is lost.
 8. Open your bot in Telegram and press **Start** 🎉
 
 > 💡 No terminal? You can also create the Worker in the Cloudflare dashboard (Workers & Pages → Create → Hello World), paste `src/worker.js`, then add the KV binding `DB`, the two secrets, and a Cron Trigger for every minute in **Settings**.
 
 **Customize:** change the feeds (any RSS/Atom feed works) and the quick-pick interests at the top of `src/worker.js`.
+
+## 🧪 Tests
+
+```bash
+npm test
+```
+
+The tests run the whole bot against a pretend Cloudflare, Telegram and RedFlagDeals, so they never message a real user. They need only Node.js 22 and no packages, and GitHub runs them on every change.
 
 ## 🗺 Project history
 

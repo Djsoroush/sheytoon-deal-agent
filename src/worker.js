@@ -13,6 +13,12 @@
  *
  * ONE-TIME LINKS (open in a browser after deploying)
  *  - /setup    -> connects the bot to Telegram, sets the menu and the welcome card
+ *
+ * STORAGE (KV)
+ *  - u:<id>   one user (name, status, interests, ignored words, quiet hours)
+ *  - ids      list of user ids, so the timer can find everyone without a slow "list" call
+ *  - q:<id>   deals waiting for a user (quiet hours, or Telegram refused the message)
+ *  - state    seen deals, known feeds, and which users have a q:<id>
  */
 
 const BOT_NAME = "Sheytoon Deal Agent";
@@ -42,6 +48,7 @@ const QUIET_DEFAULT = { on: true, start: 23, end: 8 };
 const QUIET_PRESETS = [[22, 7], [23, 8], [0, 9], [1, 10]];
 const quietOf = (u) => u.quiet || QUIET_DEFAULT;
 const hourNow = () => +new Intl.DateTimeFormat("en-CA", { timeZone: TZ, hour: "numeric", hourCycle: "h23" }).format(new Date());
+const dayNow = () => new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(new Date());
 const fmtH = (h) => `${String(h).padStart(2, "0")}:00`;
 function inQuiet(u, h = hourNow()) {
   const q = quietOf(u);
@@ -50,12 +57,16 @@ function inQuiet(u, h = hourNow()) {
 }
 const quietLabel = (u) => { const q = quietOf(u); return q.on ? `${fmtH(q.start)} – ${fmtH(q.end)}` : "Off"; };
 
+// Telegram refuses messages over 4096 characters, so long lists are shortened.
+const SHOW_WORDS = 50, SHOW_IGNORED = 30;
+const more = (list, shown, sep) => (list.length > shown ? `${sep}<i>…and ${list.length - shown} more</i>` : "");
+
 const T = {
   quiet: (u) => {
     const q = quietOf(u);
     return `🌙 <b>Quiet hours</b>\n\n` +
       (q.on ? `Now: <b>${fmtH(q.start)} – ${fmtH(q.end)}</b> (Montreal time)\n\nDuring these hours I won't send alerts. ` +
-              `Deals I find are saved and sent as a ☀️ <b>morning summary</b> when quiet hours end.`
+              `Deals I find are saved and sent as a ☀️ <b>summary</b> when quiet hours end.`
             : `Now: <b>Off</b> — I send alerts any time, day or night.`) +
       `\n\nPick new hours below, or type your own, e.g. <code>/quiet 22 7</code>`;
   },
@@ -87,9 +98,10 @@ const T = {
   askAdd: "✍️ <b>Type what you want to follow</b>\nA product, brand or store — e.g. <code>ps5</code>, <code>nike</code>, <code>costco</code>",
   list: (u) =>
     `📋 <b>Your interests</b>\n` +
-    (u.keywords.length ? u.keywords.map((w) => `• ${esc(w)}`).join("\n") : "<i>None yet — add some to start getting alerts!</i>") +
-    `\n\n🚫 <b>Ignored words:</b> ${u.exclude.length ? u.exclude.map(esc).join(", ") : "<i>none</i>"}\n\n` +
-    (u.keywords.length ? "<i>Tap ❌ to remove an interest.</i>" : ""),
+    (u.keywords.length ? u.keywords.slice(0, SHOW_WORDS).map((w) => `• ${esc(w)}`).join("\n") + more(u.keywords, SHOW_WORDS, "\n")
+                       : "<i>None yet — add some to start getting alerts!</i>") +
+    `\n\n🚫 <b>Ignored words:</b> ${u.exclude.length ? u.exclude.slice(0, SHOW_IGNORED).map(esc).join(", ") + more(u.exclude, SHOW_IGNORED, " ") : "<i>none</i>"}\n\n` +
+    (u.keywords.length ? "<i>Tap ❌ to remove an interest, or send</i> <code>/remove word</code>" : ""),
   help:
     `❓ <b>How to use ${BOT_NAME}</b>\n\n` +
     `<b>Buttons</b> — tap /menu anytime to open the main menu.\n\n` +
@@ -106,14 +118,27 @@ const T = {
     `💡 <b>Tip:</b> deal titles use <b>brand and store names</b> — add those for more alerts (sony, asics, costco…).`,
   ownerHelp:
     `\n\n👑 <b>Owner</b>\n/users — everyone and their status\n/approve_ID · /deny_ID · /kick_ID`,
+  feedDown: "⚠️ I couldn't read RedFlagDeals just now. Please try again in a few minutes.",
+  disconnected: "⚠️ <b>I can't hear anyone.</b>\nDeal alerts still work, but Telegram isn't passing on messages or button taps. Open <code>/setup</code> on the Worker's address to connect me again.",
+  confirmDelete: "⚠️ <b>Delete all your data?</b>\nThis removes your interests, waiting deals and your access to the bot.",
+  deleted: `🗑 <b>All your data was deleted.</b>\nThanks for trying ${BOT_NAME}! Send /start anytime to come back. 👋`,
+  deletedDenied: "🗑 <b>Your data was deleted.</b>\nI only keep your Telegram ID, so that a declined request isn't sent again.",
   privacy:
     `🔐 <b>Your privacy</b>\n\n` +
-    `I only save:\n• your Telegram name and @username\n• your interests and ignored words\n\n` +
+    `I only save:\n• your Telegram ID, name and @username\n• your interests, ignored words and quiet hours\n• deals waiting to be sent to you (24 hours at most)\n\n` +
     `No phone number, email or location. Only the bot owner can see the user list.\n` +
     `You can erase everything anytime with /deleteme.`,
 };
 
 // ---------------------------------------------------------------- keyboards
+
+// Short id for a word. Buttons carry this instead of a position in the list, so a double tap
+// (or a tap on an old message) can never remove a different interest.
+function wordId(w) {
+  let h = 2166136261;
+  for (const c of w) h = Math.imul(h ^ c.codePointAt(0), 16777619) >>> 0;
+  return h.toString(36);
+}
 
 const btn = (text, data) => ({ text, callback_data: data });
 const KB = {
@@ -148,7 +173,7 @@ const KB = {
     const rows = [];
     const kws = u.keywords.slice(0, 30);
     for (let i = 0; i < kws.length; i += 2) {
-      rows.push(kws.slice(i, i + 2).map((w, j) => btn(`❌ ${w}`.slice(0, 40), `rm:${i + j}`)));
+      rows.push(kws.slice(i, i + 2).map((w) => btn(`❌ ${w}`.slice(0, 40), `rx:${wordId(w)}`)));
     }
     rows.push([btn("➕ Add", "add"), btn("⭐ Quick picks", "picks"), btn("⬅️ Menu", "menu")]);
     return { inline_keyboard: rows };
@@ -190,47 +215,63 @@ const edit = (env, chatId, messageId, text, markup) =>
   tg(env, "editMessageText", { chat_id: chatId, message_id: messageId, text, parse_mode: "HTML",
     link_preview_options: { is_disabled: true }, reply_markup: markup });
 
+const ENTITIES = { quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ", ndash: "–", mdash: "—", hellip: "…",
+  lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”", eacute: "é", egrave: "è", agrave: "à", ccedil: "ç", trade: "™", reg: "®", amp: "&" };
+const codePoint = (n, raw) => (n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : raw);
 function unescapeHtml(s) {
-  for (let i = 0; i < 2; i++) {
-    s = s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-      .replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'")
-      .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
-      .replace(/&amp;/g, "&");
+  s = s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  for (let i = 0; i < 2; i++) { // twice, because feeds sometimes escape a title two times
+    s = s.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (raw, hex, dec, name) =>
+      hex ? codePoint(parseInt(hex, 16), raw) : dec ? codePoint(+dec, raw) : ENTITIES[name.toLowerCase()] ?? raw);
   }
-  return s.trim();
+  return s.replace(/\s+/g, " ").trim();
 }
-const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-// Light stemmer so "towel" = "towels", "run" = "running", "box" = "boxes", "battery" = "batteries"
+
+// ---------------------------------------------------------------- matching
+
+const KEEP = new Set(["news", "lens", "bedding"]); // look like plurals / -ing forms, but are not
+// Light stemmer so "towel" = "towels", "run" = "running", "battery" = "batteries", "cookie" = "cookies"
 function stem(w) {
-  if (/\d/.test(w)) return w;
+  if (/\d/.test(w) || KEEP.has(w)) return w;
   if (w.length <= 3) return /^[a-z][a-z]s$/.test(w) && !/(ss|us|is|as|os)$/.test(w) ? w.slice(0, 2) : w; // tvs -> tv
   const cut = (s, n) => s.slice(0, s.length - n);
-  if (/ies$/.test(w) && w.length > 4) w = cut(w, 3) + "y";
-  else if (/ves$/.test(w)) w = cut(w, 3) + "f";
+  const hasVowel = (s) => /[aeiouy]/.test(s);
+  if (/ies$/.test(w) && w.length > 4) w = cut(w, 2);                                 // batteries, cookies
   else if (/(s|x|z|ch|sh)es$/.test(w)) w = cut(w, 2);
   else if (/[^su]s$/.test(w)) w = cut(w, 1);
-  else if (/ing$/.test(w) && w.length >= 6) w = cut(w, 3);
-  else if (/ed$/.test(w) && w.length >= 5) w = cut(w, 2);
-  if (/([b-df-hj-np-tv-z])\1$/.test(w) && !/(ll|ss|ff|zz)$/.test(w)) w = cut(w, 1); // runn -> run
-  if (/e$/.test(w) && w.length > 3) w = cut(w, 1); // shoe/shoes, bake/baking
+  else if (/ing$/.test(w) && w.length >= 6 && hasVowel(cut(w, 3))) w = cut(w, 3);
+  else if (/[^e]ed$/.test(w) && w.length >= 5 && hasVowel(cut(w, 2))) w = cut(w, 2); // but not "speed"
+  if (/([b-df-hj-np-tv-z])\1$/.test(w) && !/(ll|ss|ff|zz)$/.test(w)) w = cut(w, 1);  // runn -> run
+  if (/ie$/.test(w) && w.length >= 4) return cut(w, 1);                              // cookie -> cooki
+  if (/[^aeiou]y$/.test(w) && w.length >= 4) return cut(w, 1) + "i";                 // battery -> batteri
+  if (/e$/.test(w) && w.length > 3) w = cut(w, 1);                                   // shoe/shoes, bake/baking
+  if (/v$/.test(w) && w.length > 3) w = cut(w, 1) + "f";                             // knives = knife, gloves = glove
   return w;
 }
-const stems = (s) => s.toLowerCase().replace(/['’]s\b/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(stem);
-function containsAny(text, words) {
-  const t = stems(text);
-  return words.some((w) => {
-    const k = stems(w);
-    if (!k.length) return false;
-    for (let i = 0; i + k.length <= t.length; i++) if (k.every((x, j) => t[i + j] === x)) return true;
-    return false;
-  });
+const words = (s) => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/['’]s\b/g, "").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+const stems = (s) => words(s).map(stem);
+function containsWord(title, word) {
+  const k = stems(word);
+  if (!k.length) return false;
+  // "free" means freebies, not every deal with free shipping
+  if (k.length === 1 && k[0] === stem("free")) title = title.replace(/\bfree\s+(shipping|delivery|returns?)\b/gi, " ");
+  const raw = words(title), t = raw.map(stem);
+  for (let i = 0; i + k.length <= t.length; i++) if (k.every((x, j) => t[i + j] === x)) return true;
+  // Same letters, different spacing: "ps5" = "PS 5", "airpods" = "Air Pods", "best buy" = "BestBuy"
+  const joined = stem(words(word).join(""));
+  if (joined.length < 3) return false;
+  for (let i = 0; i < raw.length; i++)
+    for (let j = i, w = ""; j < raw.length && w.length <= joined.length; j++) { w += raw[j]; if (stem(w) === joined) return true; }
+  return false;
 }
-function wants(user, title, words) {
-  words = words ?? user.keywords;
-  if (!words || !words.length) return false;
-  if (user.exclude?.length && containsAny(title, user.exclude)) return false;
-  return containsAny(title, words);
+const containsAny = (title, list) => list.some((w) => containsWord(title, w));
+// "dead" only counts as a label ("[Dead] ...", "DEAD: ...", "... - dead"), so Dead Sea and Red Dead still arrive.
+const DEAD_LABEL = /[[(*]\s*dead\s*[\])*]|^\s*dead\s*[:|–-]|[:|–-]\s*dead\s*$/i;
+const isIgnored = (title, list) => list.some((w) => (w === "dead" ? DEAD_LABEL.test(title) : containsWord(title, w)));
+function wants(user, title, interests = user.keywords) {
+  if (!interests?.length) return false;
+  if (user.exclude?.length && isIgnored(title, user.exclude)) return false;
+  return containsAny(title, interests);
 }
 const DEFAULT_INTERESTS = ["amazon", "walmart", "best buy", "costco"];
 const newUser = (name, status) => ({ name, status, keywords: [...DEFAULT_INTERESTS], exclude: ["expired", "dead"] });
@@ -241,14 +282,37 @@ function displayName(from = {}) {
 }
 const firstName = (u) => (u.name || "friend").split(" (")[0].split(" ")[0];
 
+// ---------------------------------------------------------------- price
+
+const NUM = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?`;
+const MONEY = new RegExp(
+  String.raw`\$\s?(?:${NUM})(?:k\b)?(?:\s?(?:-|–|to)\s?\$\s?(?:${NUM})(?:k\b)?)?(?:\s?(?:usd|cad)\b|\s?\/\s?(?:month|mo|year|yr|each|ea)\b)?` + // $499, $50-$80, $45/month
+  String.raw`|(?<![\d.,$])(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:[.,]\d{2})?\s?\$(?!\s?\d)`, "gi");                              // 129.99$ (Quebec style)
+// Words just before / after an amount that mean "this is not the price you pay".
+const NOT_BEFORE = /(?:\b(?:save|saves|saving|savings|reg|regular|regularly|was|orig|originally|original|msrp|list|value|valued|valued at|worth|spend|over|earn|bonus|get|off|extra|up to|credit|deposit|minimum|min|before)(?: price)?|\+)[\s.:=~(]*$/i;
+const NOT_AFTER = /^\+?[\s-]*(?:off|discount|savings?|rebate|vouchers?|coupons?|gift ?cards?|gc|credits?|value|msr|msrp|bonus|cash ?back|cheaper|down|minimum|min|less|reg|regular)\b/i;
+const IS_PRICE = /(?:\b(?:now|only|just|for|at|to|sale|clearance|price|pay)|[@=])[\s:]*$/i;
+/** The price to pay, or "" when the title is unclear. No price is better than a wrong one. */
+function priceOf(title) {
+  let first = "";
+  for (const m of title.matchAll(MONEY)) {
+    const before = title.slice(0, m.index), after = title.slice(m.index + m[0].length);
+    if (NOT_BEFORE.test(before) || NOT_AFTER.test(after) || /^ \d{3}(?!\w)/.test(after)) continue;
+    if (IS_PRICE.test(before)) return m[0].trim();
+    first ||= m[0].trim();
+  }
+  return first;
+}
+
 // A nice-looking deal card with a "View deal" button and a link preview (image).
 function dealCard(p) {
   let title = p.title, store = "";
-  const m = title.match(/^\[([^\]]+)\]\s*(.*)$/);
+  const m = title.match(/^\[([^\]]+)\]\s*(.+)$/);
   if (m) { store = m[1]; title = m[2]; }
-  const price = (title.match(/\$\s?\d[\d,]*(?:\.\d{1,2})?/) || [])[0];
+  const price = priceOf(title);
   const head = p.kind === "hot" ? "🔥 <b>HOT DEAL</b>" : "📰 <b>RFD PICK</b>";
   const text = `${head}${store ? "  ·  🏷 " + esc(store) : ""}\n\n<b>${esc(title)}</b>` + (price ? `\n\n💰 <b>${esc(price)}</b>` : "");
+  if (!/^https?:\/\//.test(p.link || "")) return { text, extra: {} }; // Telegram refuses a button without a link
   return {
     text,
     extra: {
@@ -261,12 +325,76 @@ const sendDeal = (env, cid, p) => { const c = dealCard(p); return send(env, cid,
 
 // ---------------------------------------------------------------- storage (KV)
 
-async function loadUsers(env) {
-  return (await env.DB.get("users", "json")) || { [String(env.OWNER_ID)]: newUser("Owner", "approved") };
+// Every user has their own key, so two people changing something at the same time can't overwrite each other.
+const OLD_USERS_TTL = 14 * 24 * 3600; // the old all-in-one "users" key stays two weeks, in case of a rollback
+
+// KV allows one write per second to the same key, so a refused write is tried again.
+async function put(env, key, value, options) {
+  for (let i = 0; ; i++) {
+    try { return await env.DB.put(key, JSON.stringify(value), options); } catch (e) {
+      if (i === 2) throw e;
+      await new Promise((r) => setTimeout(r, 1100));
+    }
+  }
 }
-const saveUsers = (env, users) => env.DB.put("users", JSON.stringify(users));
+const ownerDefault = () => newUser("Owner", "approved");
+async function loadUser(env, id) {
+  const u = await env.DB.get("u:" + id, "json");
+  if (u) return u;
+  if (!(await env.DB.get("ids", "json"))) { // not upgraded yet (the timer does it within a minute)
+    const old = (await env.DB.get("users", "json"))?.[id];
+    if (old) return old;
+  }
+  return id === String(env.OWNER_ID) ? ownerDefault() : null;
+}
+async function saveUser(env, id, user) {
+  await put(env, "u:" + id, user);
+  const ids = await env.DB.get("ids", "json");
+  if (ids && !ids.includes(id)) await put(env, "ids", [...ids, id]);
+}
+async function deleteUser(env, id) {
+  await env.DB.delete("u:" + id);
+  await env.DB.delete("q:" + id);
+  const old = await env.DB.get("users", "json");
+  if (old?.[id]) { delete old[id]; await put(env, "users", old, { expirationTtl: OLD_USERS_TTL }); }
+  const ids = await env.DB.get("ids", "json");
+  if (ids?.includes(id)) await put(env, "ids", ids.filter((x) => x !== id));
+}
+async function loadUsers(env) {
+  const ids = (await env.DB.get("ids", "json")) || Object.keys((await env.DB.get("users", "json")) || {});
+  const owner = String(env.OWNER_ID);
+  const all = await Promise.all([...new Set([owner, ...ids])].map(async (id) => [id, await loadUser(env, id)]));
+  return Object.fromEntries(all.filter(([, u]) => u));
+}
+async function listIds(env, prefix) {
+  const ids = [];
+  for (let cursor, done = false; !done;) {
+    const page = await env.DB.list({ prefix, cursor });
+    ids.push(...page.keys.map((k) => k.name.slice(prefix.length)));
+    done = page.list_complete; cursor = page.cursor;
+  }
+  return ids;
+}
+// First run after the upgrade: copy everyone from the old "users" key to their own key.
+async function upgradeStorage(env) {
+  const old = await env.DB.get("users", "json");
+  if (!old) return;
+  for (const [id, u] of Object.entries(old)) if (!(await env.DB.get("u:" + id, "json"))) await put(env, "u:" + id, u);
+  await put(env, "users", old, { expirationTtl: OLD_USERS_TTL });
+}
+// Once a day: repair the id list, and erase waiting deals of people who are gone.
+async function tidyStorage(env, state) {
+  const known = (await env.DB.get("ids", "json")) || [];
+  const ids = [...new Set([...(await listIds(env, "u:")), ...known])];
+  const alive = (await Promise.all(ids.map(async (id) => ((await env.DB.get("u:" + id, "json")) ? id : null)))).filter(Boolean);
+  if (JSON.stringify(alive) !== JSON.stringify(known) || !known.length) await put(env, "ids", alive);
+  for (const id of await listIds(env, "q:")) {
+    if (alive.includes(id) || id === String(env.OWNER_ID)) state.queued = [...new Set([...(state.queued || []), id])];
+    else await env.DB.delete("q:" + id);
+  }
+}
 const loadState = async (env) => (await env.DB.get("state", "json")) || { seen: [], feeds: [] };
-const saveState = (env, state) => { state.seen = state.seen.slice(-2000); return env.DB.put("state", JSON.stringify(state)); };
+const saveState = (env, state) => { state.seen = state.seen.slice(-2000); return put(env, "state", state); };
 
 // ---------------------------------------------------------------- feeds
 
@@ -296,16 +424,18 @@ async function fetchPosts() {
 
 // Show deals from the last few hours that match some words - instant proof the bot works.
 const RECENT_HOURS = 3;
+const firstOf = (hits, n) => (hits.length > n ? `. Here are the first ${n}` : "");
 async function showRecent(env, cid, user, words) {
   if (!words?.length) return;
   const posts = await fetchPosts();
+  if (!posts.length) return send(env, cid, T.feedDown);
   const since = Date.now() - RECENT_HOURS * 3600 * 1000;
   const hits = posts.filter((p) => (isNaN(p.time) || p.time >= since) && wants(user, p.title, words));
   const label = words.map((w) => `<b>${esc(w)}</b>`).join(", ");
   if (!hits.length) {
     return send(env, cid, `🔎 I checked the last ${RECENT_HOURS} hours for ${label} — nothing yet.\n📡 I'll ping you the moment a deal appears!`);
   }
-  await send(env, cid, `🔎 <b>Found ${hits.length} deal${hits.length > 1 ? "s" : ""}</b> from the last ${RECENT_HOURS} hours for ${label}:`);
+  await send(env, cid, `🔎 <b>Found ${hits.length} deal${hits.length > 1 ? "s" : ""}</b> from the last ${RECENT_HOURS} hours for ${label}${firstOf(hits, 5)}:`);
   for (const p of hits.slice(0, 5)) await sendDeal(env, cid, p);
 }
 
@@ -314,15 +444,18 @@ async function runTest(env, cid, user, word) {
   const words = word ? [word] : user.keywords;
   const label = word ? `“${esc(word)}”` : "your interests";
   if (!words.length) return send(env, cid, "🎯 Add some interests first, then I can search for you!", { reply_markup: KB.menu(user) });
+  if (!posts.length) return send(env, cid, T.feedDown, { reply_markup: KB.back });
   const hits = posts.filter((p) => wants(user, p.title, words));
   if (!hits.length) {
     return send(env, cid, `🧪 <b>Test search</b>\nI checked <b>${posts.length}</b> current deals — nothing matches ${label} right now.\n\n<i>Don't worry, I'll ping you the moment one appears!</i> 📡`, { reply_markup: KB.back });
   }
-  await send(env, cid, `🧪 <b>Test search</b> — ${hits.length} current deal${hits.length > 1 ? "s" : ""} match${hits.length > 1 ? "" : "es"} ${label}:`);
+  await send(env, cid, `🧪 <b>Test search</b> — ${hits.length} current deal${hits.length > 1 ? "s" : ""} match${hits.length > 1 ? "" : "es"} ${label}${firstOf(hits, 10)}:`);
   for (const p of hits.slice(0, 10)) await sendDeal(env, cid, p);
 }
 
 // ---------------------------------------------------------------- messages (commands & text)
+
+const MAX_INTERESTS = 100, MAX_IGNORED = 50, MAX_LENGTH = 40;
 
 async function handleMessage(env, msg) {
   if (msg?.chat?.type !== "private") return;
@@ -335,16 +468,17 @@ async function handleMessage(env, msg) {
   const cmd = isCmd ? (sp < 0 ? text : text.slice(0, sp)).split("@")[0].toLowerCase() : "";
   const arg = (isCmd ? (sp < 0 ? "" : text.slice(sp + 1)) : text).trim().toLowerCase();
 
-  const users = await loadUsers(env);
-  const user = users[cid];
+  const user = await loadUser(env, cid);
 
   // ---- new or not-yet-approved people ----
   if (!user || user.status === "pending" || user.status === "denied") {
-    if (!user && cmd === "/start") {
-      users[cid] = newUser(displayName(msg.from), "pending");
-      await saveUsers(env, users);
+    if (user && cmd === "/deleteme") await send(env, cid, T.confirmDelete, { reply_markup: KB.confirmDelete });
+    else if (user && cmd === "/privacy") await send(env, cid, T.privacy);
+    else if (!user && cmd === "/start") {
+      const fresh = newUser(displayName(msg.from), "pending");
+      await saveUser(env, cid, fresh);
       await send(env, cid, T.welcomeNew(msg.from?.first_name || "there"), { reply_markup: KB.pending });
-      await send(env, owner, `🆕 <b>New join request</b>\n\n👤 ${esc(users[cid].name)}\n🆔 <code>${cid}</code>`, { reply_markup: KB.approve(cid) });
+      await send(env, owner, `🆕 <b>New join request</b>\n\n👤 ${esc(fresh.name)}\n🆔 <code>${cid}</code>`, { reply_markup: KB.approve(cid) });
     } else if (user?.status === "pending") {
       await send(env, cid, T.stillPending, { reply_markup: KB.pending });
     }
@@ -354,32 +488,38 @@ async function handleMessage(env, msg) {
   // ---- owner-only commands ----
   if (cid === owner) {
     const m = cmd.match(/^\/(approve|deny|kick)_(-?\d+)$/);
-    if (m) return ownerAction(env, users, m[1], m[2]);
+    if (m) return ownerAction(env, m[1], m[2]);
     if (cmd === "/users") {
-      const lines = Object.entries(users).map(([k, v]) =>
+      const lines = Object.entries(await loadUsers(env)).map(([k, v]) =>
         `${k === owner ? "👑" : v.status === "pending" ? "⏳" : v.status === "approved" ? "🟢" : v.status === "stopped" ? "⏸" : "🚫"} ` +
         `<b>${esc(v.name)}</b> — ${v.keywords.length} interests` +
         (k !== owner ? `\n     /kick_${k}` : "") + (v.status === "pending" ? `  /approve_${k}` : ""));
-      return send(env, owner, `👥 <b>Users (${lines.length})</b>\n\n` + lines.join("\n"));
+      for (let i = 0; i < lines.length; i += 25) // several messages when the list is long
+        await send(env, owner, (i ? "" : `👥 <b>Users (${lines.length})</b>\n\n`) + lines.slice(i, i + 25).join("\n"));
+      return;
     }
   }
 
   // ---- approved users ----
   const kw = user.keywords, ex = user.exclude;
   let changed = false;
-  const save = async () => { if (changed) await saveUsers(env, users); };
+  const save = async () => { if (changed) await saveUser(env, cid, user); };
 
   // Plain text (no slash) = add it as an interest. Friendly and fast.
   if (!isCmd || cmd === "/add") {
     if (!arg) return send(env, cid, T.askAdd, { reply_markup: { force_reply: true, input_field_placeholder: "e.g. ps5, nike, costco" } });
-    const words = arg.split(",").map((w) => w.trim()).filter(Boolean).slice(0, 10);
-    const added = words.filter((w) => !kw.includes(w) && w.length <= 40);
+    const typed = [...new Set(arg.split(",").map((w) => w.trim()).filter(Boolean))].slice(0, 10);
+    const usable = typed.filter((w) => w.length <= MAX_LENGTH && words(w).length);
+    if (!usable.length) return send(env, cid, `🤔 Please send a word or short name with letters or numbers, up to ${MAX_LENGTH} characters.`, { reply_markup: KB.menu(user) });
+    const wanted = usable.filter((w) => !kw.includes(w));
+    const added = wanted.slice(0, Math.max(0, MAX_INTERESTS - kw.length));
+    if (wanted.length && !added.length) return send(env, cid, `📋 You already follow ${kw.length} interests, which is the maximum. Remove one first with /list.`);
     added.forEach((w) => kw.push(w));
     changed = added.length > 0;
     await save();
     await send(env, cid,
       added.length ? `✅ <b>Added:</b> ${added.map(esc).join(", ")}\n🎯 You now follow <b>${kw.length}</b> interests. I'll ping you when a deal shows up!`
-                   : `👍 You already follow <b>${words.map(esc).join(", ")}</b>.`,
+                   : `👍 You already follow <b>${usable.map(esc).join(", ")}</b>.`,
       { reply_markup: KB.menu(user) });
     if (added.length) await showRecent(env, cid, user, added);
     return;
@@ -401,6 +541,8 @@ async function handleMessage(env, msg) {
     case "/list":
       return send(env, cid, T.list(user), { reply_markup: KB.list(user) });
     case "/block":
+      if (arg.length > MAX_LENGTH || (arg && !words(arg).length)) return send(env, cid, `🤔 Please send one word or short name, up to ${MAX_LENGTH} characters.`);
+      if (arg && !ex.includes(arg) && ex.length >= MAX_IGNORED) return send(env, cid, "🚫 Your list of ignored words is full. Remove one with <code>/unblock word</code> first.");
       if (arg && !ex.includes(arg)) { ex.push(arg); changed = true; await save(); }
       return send(env, cid, arg ? `🚫 Deals with <b>${esc(arg)}</b> will be ignored.` : "Send <code>/block word</code>, e.g. <code>/block refurbished</code>");
     case "/unblock":
@@ -410,15 +552,15 @@ async function handleMessage(env, msg) {
       return runTest(env, cid, user, arg);
     case "/deleteme":
       if (cid === owner) return send(env, cid, "👑 You're the owner, so your data stays. Use /list to clear interests.");
-      return send(env, cid, "⚠️ <b>Delete all your data?</b>\nThis removes your interests and your access to the bot.", { reply_markup: KB.confirmDelete });
+      return send(env, cid, T.confirmDelete, { reply_markup: KB.confirmDelete });
     case "/quiet": {
-      const a = arg.split(/[\s:-]+/).filter(Boolean);
-      if (a[0] === "off") { user.quiet = { ...quietOf(user), on: false }; changed = true; }
-      else if (a[0] === "on") { user.quiet = { ...quietOf(user), on: true }; changed = true; }
-      else if (a.length >= 2 && a.slice(0, 2).every((x) => /^\d{1,2}$/.test(x) && +x < 24)) {
-        user.quiet = { on: true, start: +a[0], end: +a[1] }; changed = true;
+      const hours = arg.match(/^(\d{1,2})(?::00)?(?:\s*(?:-|–|to)\s*|\s+)(\d{1,2})(?::00)?$/); // "23 8", "23:00-8:00"
+      if (arg === "off") { user.quiet = { ...quietOf(user), on: false }; changed = true; }
+      else if (arg === "on") { user.quiet = { ...quietOf(user), on: true }; changed = true; }
+      else if (hours && +hours[1] < 24 && +hours[2] < 24 && +hours[1] !== +hours[2]) {
+        user.quiet = { on: true, start: +hours[1], end: +hours[2] }; changed = true;
       } else if (arg) {
-        return send(env, cid, "⏰ Please use hours from 0 to 23, e.g. <code>/quiet 23 8</code> or <code>/quiet off</code>.", { reply_markup: KB.quiet(user) });
+        return send(env, cid, "⏰ Please use two different hours from 0 to 23, e.g. <code>/quiet 23 8</code>, or <code>/quiet off</code>.", { reply_markup: KB.quiet(user) });
       }
       await save();
       return send(env, cid, (changed ? "✅ <b>Saved!</b>\n\n" : "") + T.quiet(user), { reply_markup: KB.quiet(user) });
@@ -430,22 +572,23 @@ async function handleMessage(env, msg) {
   }
 }
 
-async function ownerAction(env, users, action, target, editRef) {
+async function ownerAction(env, action, target, editRef) {
   const owner = String(env.OWNER_ID);
-  const t = users[target];
+  const t = await loadUser(env, target);
   let note;
-  if (!t) note = "⚠️ That user was not found.";
+  if (!t || (t.erased && action !== "kick")) note = "⚠️ That user was not found.";
+  else if (action === "approve" && (t.status === "approved" || t.status === "stopped")) note = `👍 ${esc(t.name)} is already approved.`;
   else if (action === "approve") {
     t.status = "approved";
-    await saveUsers(env, users);
+    await saveUser(env, target, t);
     await send(env, target, T.approved(firstName(t)), { reply_markup: KB.menu(t) });
     await showRecent(env, target, t, t.keywords);
     note = `✅ <b>Approved</b> ${esc(t.name)}`;
-  } else if (action === "deny") {
-    t.status = "denied"; await saveUsers(env, users);
+  } else if (action === "deny" && target !== owner) {
+    t.status = "denied"; await saveUser(env, target, t);
     note = `🚫 <b>Denied</b> ${esc(t.name)}`;
   } else if (action === "kick" && target !== owner) {
-    delete users[target]; await saveUsers(env, users);
+    await deleteUser(env, target);
     note = `👋 <b>Removed</b> ${esc(t.name)}`;
   }
   if (!note) return;
@@ -460,17 +603,24 @@ async function handleCallback(env, cq) {
   const data = cq.data || "";
   const owner = String(env.OWNER_ID);
   let toast = "";
-  const users = await loadUsers(env);
-  const user = users[cid];
+  const user = await loadUser(env, cid);
+  const save = () => saveUser(env, cid, user);
 
   try {
     if (cid === owner && /^(ap|dn):/.test(data)) {
       const [a, target] = data.split(":");
-      await ownerAction(env, users, a === "ap" ? "approve" : "deny", target, mid);
+      await ownerAction(env, a === "ap" ? "approve" : "deny", target, mid);
       toast = a === "ap" ? "Approved ✅" : "Denied";
       return;
     }
     if (data === "privacy") { await send(env, cid, T.privacy); return; }
+    if (data === "delyes" && user && cid !== owner) {
+      const denied = user.status === "denied";
+      await deleteUser(env, cid);
+      if (denied) await saveUser(env, cid, { name: "Erased user", status: "denied", erased: true, keywords: [], exclude: [] });
+      await edit(env, cid, mid, denied ? T.deletedDenied : T.deleted);
+      return;
+    }
     if (!user || user.status === "pending" || user.status === "denied") { toast = "⏳ Waiting for approval"; return; }
 
     const kw = user.keywords;
@@ -482,14 +632,17 @@ async function handleCallback(env, cq) {
       if (p) {
         const i = kw.indexOf(p[2]);
         if (i >= 0) { kw.splice(i, 1); toast = `Removed ${p[1]}`; } else { kw.push(p[2]); toast = `✅ ${p[1]} added`; recent = p[2]; }
-        await saveUsers(env, users);
+        await save();
         await tg(env, "editMessageReplyMarkup", { chat_id: cid, message_id: mid, reply_markup: KB.picks(user) });
         if (recent) { await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: toast }); toast = null; await showRecent(env, cid, user, [recent]); }
       }
     } else if (data === "list") await edit(env, cid, mid, T.list(user), KB.list(user));
-    else if (data.startsWith("rm:")) {
-      const w = kw[+data.slice(3)];
-      if (w) { kw.splice(kw.indexOf(w), 1); toast = `Removed ${w}`; await saveUsers(env, users); }
+    else if (data.startsWith("rx:")) {
+      const i = kw.findIndex((w) => wordId(w) === data.slice(3));
+      if (i >= 0) { toast = `Removed ${kw[i]}`; kw.splice(i, 1); await save(); }
+      await edit(env, cid, mid, T.list(user), KB.list(user));
+    } else if (data.startsWith("rm:")) { // button from before the update: it only knew a position, so refresh the list
+      toast = "I refreshed this list. Please tap again.";
       await edit(env, cid, mid, T.list(user), KB.list(user));
     } else if (data === "add") {
       await send(env, cid, T.askAdd, { reply_markup: { force_reply: true, input_field_placeholder: "e.g. ps5, nike, costco" } });
@@ -501,23 +654,19 @@ async function handleCallback(env, cq) {
     } else if (data === "toggle") {
       user.status = user.status === "stopped" ? "approved" : "stopped";
       toast = user.status === "stopped" ? "⏸ Alerts paused" : "▶️ Alerts on";
-      await saveUsers(env, users);
+      await save();
       await edit(env, cid, mid, T.menu(user), KB.menu(user));
     } else if (data === "quiet") await edit(env, cid, mid, T.quiet(user), KB.quiet(user));
     else if (data.startsWith("qh:")) {
       const pr = QUIET_PRESETS[+data.slice(3)];
-      if (pr) { user.quiet = { on: true, start: pr[0], end: pr[1] }; toast = `🌙 Quiet ${fmtH(pr[0])}–${fmtH(pr[1])}`; await saveUsers(env, users); }
+      if (pr) { user.quiet = { on: true, start: pr[0], end: pr[1] }; toast = `🌙 Quiet ${fmtH(pr[0])}–${fmtH(pr[1])}`; await save(); }
       await edit(env, cid, mid, T.quiet(user), KB.quiet(user));
     } else if (data === "qtoggle") {
       const q = quietOf(user); user.quiet = { ...q, on: !q.on };
       toast = user.quiet.on ? "🌙 Quiet hours on" : "🔔 Alerts 24/7";
-      await saveUsers(env, users);
+      await save();
       await edit(env, cid, mid, T.quiet(user), KB.quiet(user));
     } else if (data === "help") await edit(env, cid, mid, T.help + (cid === owner ? T.ownerHelp : ""), KB.back);
-    else if (data === "delyes" && cid !== owner) {
-      delete users[cid]; await saveUsers(env, users);
-      await edit(env, cid, mid, "🗑 <b>All your data was deleted.</b>\nThanks for trying " + BOT_NAME + "! Send /start anytime to come back. 👋");
-    }
   } finally {
     if (toast !== null) await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: toast || undefined });
   }
@@ -525,14 +674,23 @@ async function handleCallback(env, cq) {
 
 // ---------------------------------------------------------------- timer (every minute)
 
+const MAX_SENDS = 40;       // Cloudflare's free plan allows 50 outside requests per run, and the feeds need some
+const MAX_SENDS_EACH = 10;  // per user and run, so nobody waits behind someone with a long list
+const MAX_WAITING = 15;     // deals kept for one user
+const WAIT_LIMIT = 24 * 3600 * 1000; // a deal older than a day is not worth sending
+
 async function checkDeals(env) {
-  const hour = hourNow();
-  const held = {};
-  const [state, users, posts] = await Promise.all([loadState(env), loadUsers(env), fetchPosts()]);
+  const hour = hourNow(), now = Date.now(), today = dayNow();
+  const [state, posts] = await Promise.all([loadState(env), fetchPosts()]);
+  let stateChanged = false;
+  if (state.version !== 2) { await upgradeStorage(env); state.version = 2; stateChanged = true; }
+  if (state.day !== today) { await tidyStorage(env, state); await warnIfDisconnected(env); state.day = today; stateChanged = true; }
+  const users = await loadUsers(env);
+
+  // 1. Which deals are new?
   const seen = new Set(state.seen);
   const known = new Set(state.feeds || []);
   const fresh = [];
-  let stateChanged = false;
   for (const p of posts) {
     if (!p.id || seen.has(p.id)) continue;
     seen.add(p.id); state.seen.push(p.id); stateChanged = true;
@@ -540,36 +698,81 @@ async function checkDeals(env) {
   }
   for (const f of new Set(posts.map((p) => p.feed))) if (!known.has(f)) { known.add(f); stateChanged = true; }
   state.feeds = [...known];
-  let sent = 0;
-  for (const p of fresh)
-    for (const [cid, u] of Object.entries(users))
-      if (u.status === "approved" && wants(u, p.title)) {
-        if (inQuiet(u, hour)) { (held[cid] ||= []).push(p); }
-        else { await sendDeal(env, cid, p); sent++; }
-      }
-  // Save deals found during someone's quiet hours (max 15 per person).
-  for (const [cid, list] of Object.entries(held)) {
-    const old = (await env.DB.get("q:" + cid, "json")) || [];
-    await env.DB.put("q:" + cid, JSON.stringify([...old, ...list].slice(-15)));
+
+  // 2. Put them in each user's queue, together with deals that are still waiting.
+  const queues = {}, before = {};
+  for (const cid of state.queued || []) {
+    const saved = (await env.DB.get("q:" + cid, "json")) || [];
+    before[cid] = JSON.stringify(saved);
+    queues[cid] = users[cid] ? saved.filter((p) => (p.at ?? p.time ?? 0) > now - WAIT_LIMIT) : [];
   }
-  // Quiet hours just ended -> send the morning summary.
   for (const [cid, u] of Object.entries(users)) {
-    const q = quietOf(u);
-    if (u.status !== "approved" || !q.on || hour !== q.end) continue;
-    const list = await env.DB.get("q:" + cid, "json");
-    if (!list?.length) continue;
-    await env.DB.delete("q:" + cid);
-    await send(env, cid, `☀️ <b>Good morning!</b> While your quiet hours were on, I found <b>${list.length}</b> deal${list.length > 1 ? "s" : ""} for you:`);
-    for (const p of list) await sendDeal(env, cid, p);
+    if (u.status !== "approved") continue;
+    const quiet = inQuiet(u, hour);
+    const hits = fresh.filter((p) => wants(u, p.title));
+    if (hits.length) queues[cid] = [...(queues[cid] || []), ...hits.map(({ title, link, kind }) => ({ title, link, kind, at: now, quiet }))].slice(-MAX_WAITING);
   }
-  if (stateChanged) await saveState(env, state); // only write when something changed (free plan limit)
-  console.log(`Read ${posts.length} posts, ${fresh.length} new, ${sent} alert(s) sent.`);
+
+  // 3. Send what can be sent now. Anything left stays in the queue for the next minute.
+  const sent = await deliver(env, users, queues, hour);
+
+  // 4. Save, only when something changed (free plan limit).
+  for (const [cid, list] of Object.entries(queues)) {
+    if (!list.length) { if (before[cid]) await env.DB.delete("q:" + cid); }
+    else if (JSON.stringify(list) !== before[cid]) await put(env, "q:" + cid, list);
+  }
+  const queued = Object.keys(queues).filter((cid) => queues[cid].length);
+  if (JSON.stringify(queued) !== JSON.stringify(state.queued || [])) { state.queued = queued; stateChanged = true; }
+  if (stateChanged) await saveState(env, state);
+  console.log(`Read ${posts.length} posts, ${fresh.length} new, ${sent} alert(s) sent, ${queued.length} user(s) waiting.`);
+}
+
+// Takes turns between users, one message each, until everything is sent or the limit is reached.
+async function deliver(env, users, queues, hour) {
+  let left = MAX_SENDS, sent = 0;
+  const count = {};
+  let ready = Object.keys(queues).filter((cid) => queues[cid].length && users[cid]?.status === "approved" && !inQuiet(users[cid], hour));
+  while (ready.length && left > 0) {
+    const next = [];
+    for (const cid of ready) {
+      if (left <= 0) break;
+      const list = queues[cid], held = list.filter((p) => p.quiet).length;
+      left--; count[cid] = (count[cid] || 0) + 1;
+      const hello = hour >= 5 && hour < 12 ? "☀️ <b>Good morning!</b> " : "🌙 ";
+      const r = held
+        ? await send(env, cid, `${hello}While your quiet hours were on, I found <b>${held}</b> deal${held > 1 ? "s" : ""} for you:`)
+        : await sendDeal(env, cid, list[0]);
+      if (r.error_code === 403) { // the user blocked the bot: pause them until they send /start again
+        queues[cid] = [];
+        users[cid].status = "stopped";
+        await saveUser(env, cid, users[cid]);
+        continue;
+      }
+      if (!r.ok && r.error_code !== 400) continue; // busy or offline: keep the deals, try again next minute
+      if (held) list.forEach((p) => { p.quiet = false; });
+      else { list.shift(); if (r.ok) sent++; } // 400 = Telegram will never accept this message, so drop it
+      if (list.length && count[cid] < MAX_SENDS_EACH) next.push(cid);
+    }
+    ready = next;
+  }
+  return sent;
 }
 
 // ---------------------------------------------------------------- setup
 
+const connection = async (env) => (await tg(env, "getWebhookInfo", {})).result;
+
+// Alerts keep working when Telegram stops passing on messages, so nobody would notice. Checked once a day.
+async function warnIfDisconnected(env) {
+  const info = await connection(env);
+  if (info && !info.url) await send(env, String(env.OWNER_ID), T.disconnected);
+}
+
+// Safe for anyone to open: it only connects the bot to its own address. Details go to the private log.
 async function setup(env, origin) {
   const results = [];
+  const old = await connection(env); // read it before it is replaced, to see why messages stopped
+  if (old) console.log(`Before setup: ${old.url || "not connected"}, ${old.pending_update_count || 0} waiting, last error: ${old.last_error_message || "none"}`);
   const hook = await tg(env, "setWebhook", {
     url: `${origin}/telegram`, secret_token: await webhookSecret(env), allowed_updates: ["message", "callback_query"],
   });
