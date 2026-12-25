@@ -15,6 +15,7 @@
 - Each user has their own KV key, so two people changing something at the same moment can't overwrite each other.
 - If Telegram is busy or offline, the deal stays in the user's queue and is sent again a minute later, for up to 24 hours.
 - At most 40 messages are sent per run, because the free plan allows 50 outside requests. The rest follow a minute later.
+- A photo for everyone goes to 40 people at a time; with more users, the owner gets a button for the next part. The first tap removes the buttons, so a double tap can't send it twice.
 - The timer reads every user once a minute. The free plan's 100,000 KV reads a day are enough for roughly 60 users.
 - KV writes happen only when data changes, which keeps the bot well inside the free plan (1,000 writes/day).
 - A brand-new feed is "remembered" on its first read, so users never get flooded with old posts.

@@ -132,7 +132,7 @@ const T = {
     `/deleteme — erase all your data\n\n` +
     `💡 <b>Tip:</b> deal titles use <b>brand and store names</b> — add those for more alerts (sony, asics, costco…).`,
   ownerHelp:
-    `\n\n👑 <b>Owner</b>\n/users — everyone and their status\n/approve_ID · /deny_ID · /kick_ID`,
+    `\n\n👑 <b>Owner</b>\n/users — everyone and their status\n/approve_ID · /deny_ID · /kick_ID\n📣 Send me a photo with a caption to share it with everyone`,
   feedDown: "⚠️ I couldn't read RedFlagDeals just now. Please try again in a few minutes.",
   disconnected: "⚠️ <b>I can't hear anyone.</b>\nDeal alerts still work, but Telegram isn't passing on messages or button taps. Open <code>/setup</code> on the Worker's address to connect me again.",
   confirmDelete: "⚠️ <b>Delete all your data?</b>\nThis removes your interests, waiting deals and your access to the bot.",
@@ -583,6 +583,7 @@ async function handleMessage(env, msg) {
   if (msg?.chat?.type !== "private") return;
   const cid = String(msg.chat.id);
   const owner = String(env.OWNER_ID);
+  if (cid === owner && msg.photo) return previewNews(env, msg);
   const text = (msg.text || "").trim();
   if (!text) return;
   const isCmd = text.startsWith("/");
@@ -734,6 +735,41 @@ async function ownerAction(env, action, target, editRef) {
   return editRef ? edit(env, owner, editRef, note) : send(env, owner, note);
 }
 
+// ---------------------------------------------------------------- a photo for everyone (owner only)
+
+// The owner sends a photo with a caption, sees exactly what people will get, and confirms with a button.
+const photoOf = (msg) => ({ photo: msg.photo.at(-1).file_id, caption: msg.caption, caption_entities: msg.caption_entities });
+/** People who get the photo, in a fixed order, so a long list can continue after the last ID. */
+async function readers(env, after = 0) {
+  const users = Object.entries(await loadUsers(env)).filter(([id, u]) => (u.status === "approved" || u.status === "stopped") && +id > after);
+  return users.sort(([a], [b]) => a - b);
+}
+const newsButtons = (count, after = 0) => ({ inline_keyboard: [
+  [btn(after ? `📣 Send to the next ${count}` : `📣 Send to everyone (${count})`, `news:${after}`)], [btn("Cancel", "newsno")],
+] });
+
+async function previewNews(env, msg) {
+  return tg(env, "sendPhoto", { chat_id: String(env.OWNER_ID), ...photoOf(msg), reply_markup: newsButtons((await readers(env)).length) });
+}
+
+async function sendNews(env, cq, after) {
+  const owner = String(env.OWNER_ID), message = cq.message;
+  // Telegram removes the buttons only once, so a double tap can't send the photo twice.
+  const first = await tg(env, "editMessageReplyMarkup", { chat_id: owner, message_id: message.message_id, reply_markup: { inline_keyboard: [] } });
+  if (!first.ok) return "Not sent. If the buttons are gone, it was already sent.";
+  const waiting = await readers(env, after), now = waiting.slice(0, MAX_SENDS), hour = hourNow();
+  const missed = [];
+  for (const [id, u] of now) {
+    // Paused, or in quiet hours: the photo arrives without a sound.
+    const r = await tg(env, "sendPhoto", { chat_id: id, ...photoOf(message), disable_notification: u.status === "stopped" || inQuiet(u, hour) });
+    if (!r.ok) missed.push(`${esc(u.name)}${r.error_code === 403 ? " (blocked the bot)" : ""}`);
+  }
+  const left = waiting.length - now.length;
+  await send(env, owner, `📣 <b>Sent to ${now.length - missed.length} of ${now.length}</b>` + (missed.length ? `\n\nNot delivered: ${missed.join(", ")}` : ""));
+  if (left) await tg(env, "sendPhoto", { chat_id: owner, ...photoOf(message), reply_markup: newsButtons(left, now.at(-1)[0]) });
+  return "📣 Done";
+}
+
 // ---------------------------------------------------------------- button taps
 
 async function handleCallback(env, cq) {
@@ -750,6 +786,11 @@ async function handleCallback(env, cq) {
       const [a, target] = data.split(":");
       await ownerAction(env, a === "ap" ? "approve" : "deny", target, mid);
       toast = a === "ap" ? "Approved ✅" : "Denied";
+      return;
+    }
+    if (cid === owner && data.startsWith("news") && cq.message.photo) {
+      if (data === "newsno") await tg(env, "deleteMessage", { chat_id: cid, message_id: mid });
+      else toast = await sendNews(env, cq, +data.split(":")[1]);
       return;
     }
     if (data === "privacy") { await send(env, cid, T.privacy); return; }

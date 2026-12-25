@@ -65,6 +65,9 @@ export function startBot({ users = {}, kv = {}, upgraded = true, time = "2026-12
   bot.says = (id, text, answering) => bot.post({ message: { chat: { id: +id, type: "private" }, from: { first_name: "Alex" }, text,
     ...(answering && { reply_to_message: { from: { is_bot: true }, text: answering.text.replace(/<[^>]+>/g, "") } }) } });
   bot.taps = (id, data) => bot.post({ callback_query: { id: "cb", data, message: { message_id: 7, chat: { id: +id } } } });
+  bot.sendsPhoto = (id, caption) => bot.post({ message: { chat: { id: +id, type: "private" }, photo: [{ file_id: "small" }, { file_id: "big" }], caption } });
+  bot.tapsPhoto = (id, data, caption) => bot.post({ callback_query: { id: "cb", data, message: { message_id: 7, chat: { id: +id }, photo: [{ file_id: "small" }, { file_id: "big" }], caption } } });
+  bot.photosTo = (id) => bot.messages.filter((m) => m.method === "sendPhoto" && String(m.chat_id) === String(id));
   bot.at = (iso) => { bot.now = RealDate.parse(iso); };
   bot.stored = (k) => (data.has(k) ? JSON.parse(data.get(k)) : null);
   bot.keys = () => [...data.keys()];

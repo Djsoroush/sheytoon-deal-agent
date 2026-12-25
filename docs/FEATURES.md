@@ -12,6 +12,7 @@
 - 💰 **Careful prices** — the card shows the price you pay, not the discount (*"Save $100, now $499"* shows $499), and shows none when the title is unclear
 - 🌙 **Quiet hours** — no alerts at night (default 11 PM–8 AM, editable per user); held deals arrive together when quiet hours end
 - 🔐 **Invite-only** — the owner approves or denies new users with one tap
+- 📣 **A photo for everyone** — the owner sends the bot a photo with a caption, checks the preview and taps one button; it arrives without a sound for people who are paused or in quiet hours
 - ⭐ **Interactive UI** — inline buttons, quick-pick interests, rich deal cards with a "View deal" button and image preview
 - 🧪 **Test search** — search current deals on demand
 - 📰 **Two sources** — RFD Hot Deals forum + RFD editors' picks
@@ -34,3 +35,4 @@ Everything also works with buttons: send `/menu`.
 | `/stop` · `/start` | Pause or resume alerts |
 | `/privacy` · `/deleteme` | See what is stored · erase your data |
 | `/users` *(owner)* | List users; approve, deny or remove them |
+| A photo with a caption *(owner)* | Preview it, then send it to everyone |

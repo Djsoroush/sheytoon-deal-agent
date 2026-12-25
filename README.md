@@ -71,7 +71,7 @@ The bot has real users, so I can’t try new code on them. The tests start the c
 Telegram and RedFlagDeals, then type messages, tap buttons and move the clock.
 
 They exist for a reason: a review of the first version found real mistakes, such as showing the discount as the price and
-losing a deal when Telegram was busy. Those cases are now among the [136 tests](test/bot.test.js) that run on every
+losing a deal when Telegram was busy. Those cases are now among the [141 tests](test/bot.test.js) that run on every
 change.
 
 ## What it looks like
@@ -80,7 +80,7 @@ change.
 <p align="center"><sub>These are the bot’s real messages and buttons, drawn by a script with sample deals. No real chat is shown.</sub></p>
 
 **Main features:** interests and ignored words, a budget for each interest, quiet hours, one-tap quick picks, a search of
-current deals, approval of new users by the owner, and `/deleteme` to erase your data.
+current deals, approval of new users by the owner, a photo for everyone (sent by the owner), and `/deleteme` to erase your data.
 [See all the features and commands](docs/FEATURES.md).
 
 ## How it works

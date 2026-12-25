@@ -511,3 +511,53 @@ test("an ignored word also covers the other names", async () => {
   await bot.minute();
   assert.equal(bot.deals(2).length, 0);
 });
+
+// ------------------------------------------------------------------ a photo for everyone
+const HELLO = "🎄 Merry Christmas";
+test("a photo from the owner is only previewed until the button is tapped", async () => {
+  const bot = startBot({ users: { 2: person(), 3: person({ status: "stopped" }), 4: person({ status: "pending" }), 5: person({ status: "denied" }) } });
+  await bot.sendsPhoto(OWNER, HELLO);
+  assert.equal(bot.messages.length, 1);
+  const [preview] = bot.photosTo(OWNER);
+  assert.equal(preview.photo, "big"); assert.equal(preview.caption, HELLO);
+  assert.match(preview.reply_markup.inline_keyboard[0][0].text, /everyone \(3\)/);
+  await bot.tapsPhoto(OWNER, "news:0", HELLO);
+  assert.equal(bot.photosTo(2)[0].caption, HELLO);
+  assert.equal(bot.photosTo(2)[0].disable_notification, false);
+  assert.equal(bot.photosTo(3)[0].disable_notification, true); // paused: no sound
+  assert.equal(bot.photosTo(4).length + bot.photosTo(5).length, 0);
+  assert.match(bot.sentTo(OWNER)[0].text, /3 of 3/);
+});
+
+test("only the owner can send a photo to everyone", async () => {
+  const bot = startBot({ users: { 2: person(), 3: person() } });
+  await bot.sendsPhoto(2, HELLO); await bot.tapsPhoto(2, "news:0", HELLO);
+  assert.equal(bot.photosTo(2).length + bot.photosTo(3).length + bot.photosTo(OWNER).length, 0);
+});
+
+test("a double tap sends the photo once", async () => {
+  const bot = startBot({ users: { 2: person() } });
+  let edits = 0;
+  bot.telegram = (m) => (m.method === "editMessageReplyMarkup" && ++edits > 1 ? { ok: false, error_code: 400, description: "message is not modified" } : { ok: true });
+  await Promise.all([bot.tapsPhoto(OWNER, "news:0", HELLO), bot.tapsPhoto(OWNER, "news:0", HELLO)]);
+  assert.equal(bot.photosTo(2).length, 1);
+});
+
+test("the photo is silent in quiet hours, and someone who blocked the bot is reported", async () => {
+  const bot = startBot({ users: { 2: person(), 3: person({ name: "Sam" }) }, time: NIGHT });
+  bot.telegram = (m) => (String(m.chat_id) === "3" ? { ok: false, error_code: 403 } : { ok: true });
+  await bot.tapsPhoto(OWNER, "news:0", HELLO);
+  assert.equal(bot.photosTo(2)[0].disable_notification, true);
+  assert.match(bot.sentTo(OWNER)[0].text, /2 of 3[\s\S]*Sam \(blocked the bot\)/);
+});
+
+test("a long list is sent in parts, under 50 requests each, and everyone gets the photo once", async () => {
+  const ids = Array.from({ length: 58 }, (_, i) => String(i + 2));
+  const bot = startBot({ users: Object.fromEntries(ids.map((id) => [id, person()])) });
+  await bot.tapsPhoto(OWNER, "news:0", HELLO);
+  assert.ok(bot.requests <= 50);
+  const next = bot.photosTo(OWNER).at(-1).reply_markup.inline_keyboard[0][0];
+  assert.match(next.text, /next 19/);
+  await bot.tapsPhoto(OWNER, next.callback_data, HELLO);
+  for (const id of ids) assert.equal(bot.photosTo(id).length, 1);
+});
